@@ -1,0 +1,170 @@
+#include <cwchar>
+#include <string>
+
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <gdiplus.h>
+
+#include "app_version.h"
+#include "core/catalog.h"
+#include "ui/main_window.h"
+#include "ui/text.h"
+
+namespace {
+
+void enable_per_monitor_dpi()
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32)
+        return;
+    using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    auto set_context = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+        reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
+    if (set_context) {
+        if (set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+            return;
+        if (GetLastError() == ERROR_ACCESS_DENIED)
+            return;
+    }
+    using SetProcessDpiAwareFn = BOOL(WINAPI*)();
+    auto set_aware = reinterpret_cast<SetProcessDpiAwareFn>(
+        reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDPIAware")));
+    if (set_aware)
+        set_aware();
+}
+
+void write_console_line(const std::wstring& text)
+{
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (out && out != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            const std::wstring line = text + L"\r\n";
+            WriteConsoleW(out, line.c_str(), static_cast<DWORD>(line.size()), &written, nullptr);
+        }
+        FreeConsole();
+    }
+}
+
+int page_code_for(const std::wstring& page)
+{
+    if (page.empty() || page == L"home")
+        return kShowHome;
+    if (page == L"settings")
+        return kShowSettings;
+    const core::AppId id = core::app_from_key(page);
+    if (id != core::AppId::Count)
+        return kShowAppBase + static_cast<int>(id);
+    return kShowDefault;
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
+{
+    enable_per_monitor_dpi();
+    SetCurrentProcessExplicitAppUserModelID(L"LightSuite.LightSuite");
+
+    bool start_minimized = false;
+    bool quit_flag = false;
+    bool version_flag = false;
+    bool quick_flag = false;
+    std::wstring page;
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            const std::wstring arg = argv[i];
+            if (arg == L"--minimized" || arg == L"--tray") {
+                start_minimized = true;
+            } else if (arg == L"--quit") {
+                quit_flag = true;
+            } else if (arg == L"--version") {
+                version_flag = true;
+            } else if (arg == L"--quick") {
+                quick_flag = true;
+            } else if (arg.rfind(L"--page=", 0) == 0) {
+                page = arg.substr(7);
+            } else if (arg == L"--page" && i + 1 < argc) {
+                page = argv[++i];
+            }
+        }
+        LocalFree(argv);
+    }
+
+    if (version_flag) {
+        write_console_line(L"LightSuite v" LIGHTSUITE_VERSION_WIDE);
+        return 0;
+    }
+
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\LightSuite.SingleInstance");
+    const bool already_running = mutex && GetLastError() == ERROR_ALREADY_EXISTS;
+    if (already_running) {
+        HWND existing = FindWindowW(L"LightSuite.MainWindow", nullptr);
+        if (existing) {
+            if (quit_flag)
+                PostMessageW(existing, WM_APP_QUIT_REQUEST, 0, 0);
+            else if (!start_minimized)
+                PostMessageW(existing, WM_APP_SHOW, static_cast<WPARAM>(page_code_for(page)), 0);
+        }
+        if (mutex)
+            CloseHandle(mutex);
+        return 0;
+    }
+
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    Gdiplus::GdiplusStartupInput gdiplus_input;
+    ULONG_PTR gdiplus_token = 0;
+    if (Gdiplus::GdiplusStartup(&gdiplus_token, &gdiplus_input, nullptr) != Gdiplus::Ok) {
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        if (mutex)
+            CloseHandle(mutex);
+        return 1;
+    }
+    if (!text_init()) {
+        Gdiplus::GdiplusShutdown(gdiplus_token);
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        if (mutex)
+            CloseHandle(mutex);
+        return 1;
+    }
+
+    int exit_code = 0;
+    {
+        MainWindow window(instance, page);
+        if (window.create(start_minimized || quick_flag)) {
+            if (quick_flag) {
+                if (!start_minimized) {
+                    // Keep the main window hidden while inspecting the compact panel.
+                    ShowWindow(window.hwnd(), SW_HIDE);
+                }
+                window.open_quick_panel();
+            }
+            window.start_initial_checks();
+            MSG msg;
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            exit_code = static_cast<int>(msg.wParam);
+        } else {
+            exit_code = 1;
+        }
+    }
+
+    text_shutdown();
+    Gdiplus::GdiplusShutdown(gdiplus_token);
+    if (SUCCEEDED(com))
+        CoUninitialize();
+    if (mutex)
+        CloseHandle(mutex);
+    return exit_code;
+}

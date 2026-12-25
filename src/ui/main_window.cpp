@@ -1,0 +1,3760 @@
+#include "main_window.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <cwctype>
+#include <string>
+#include <vector>
+
+#include <objbase.h>
+#include <shellapi.h>
+#include <windowsx.h>
+
+#include "ui_style.h"
+#include "widgets.h"
+
+namespace {
+
+constexpr wchar_t kGlyphHome[] = L"\uE80F";
+constexpr wchar_t kGlyphSettings[] = L"\uE713";
+constexpr wchar_t kGlyphApp[] = L"\uE71D";
+constexpr wchar_t kGlyphSync[] = L"\uE895";
+constexpr wchar_t kGlyphRefresh[] = L"\uE72C";
+constexpr wchar_t kGlyphFolder[] = L"\uE8B7";
+constexpr wchar_t kGlyphDelete[] = L"\uE74D";
+constexpr wchar_t kGlyphCheck[] = L"\uE73E";
+constexpr wchar_t kGlyphWarning[] = L"\uE7BA";
+constexpr wchar_t kGlyphStartup[] = L"\uE7E8";
+constexpr wchar_t kGlyphLink[] = L"\uE71B";
+constexpr wchar_t kGlyphInfo[] = L"\uE946";
+constexpr wchar_t kGlyphChevronLeft[] = L"\uE76B";
+constexpr wchar_t kGlyphChevronRight[] = L"\uE76C";
+constexpr wchar_t kGlyphPrev[] = L"\uE892";
+constexpr wchar_t kGlyphNext[] = L"\uE893";
+constexpr wchar_t kGlyphPlay[] = L"\uE768";
+constexpr wchar_t kGlyphPause[] = L"\uE769";
+constexpr wchar_t kGlyphMusicNote[] = L"\uE8D6";
+constexpr wchar_t kGlyphOpen[] = L"\uE8A7";
+constexpr wchar_t kGlyphSearch[] = L"\uE721";
+constexpr wchar_t kGlyphVolume[] = L"\uE74F";
+constexpr wchar_t kGlyphDisplay[] = L"\uE7F4";
+
+constexpr int kSidebarW = 84;
+constexpr int kClientW = 960;
+constexpr int kClientH = 640;
+constexpr int kContentX = 108; // sidebar + 24 padding
+constexpr int kContentW = 828;
+
+COLORREF on_color(COLORREF c)
+{
+    const double lum = (0.299 * GetRValue(c) + 0.587 * GetGValue(c) + 0.114 * GetBValue(c)) / 255.0;
+    return lum > 0.58 ? RGB(20, 16, 12) : RGB(255, 255, 255);
+}
+
+std::wstring utf8_to_wide(const char* text)
+{
+    if (!text || !*text)
+        return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+    if (n <= 1)
+        return std::wstring();
+    std::wstring out(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, out.data(), n);
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring& text)
+{
+    if (text.empty())
+        return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr,
+                                      nullptr);
+    if (n <= 0)
+        return std::string();
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring format_clock(int seconds)
+{
+    if (seconds < 0)
+        seconds = 0;
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%d:%02d", seconds / 60, seconds % 60);
+    return std::wstring(buf);
+}
+
+// dB stored x100 (LightAPO tone state): "-6 dB", "-6.5 dB", "-6.25 dB".
+std::wstring format_db_x100(int db_x100)
+{
+    const int whole = db_x100 / 100;
+    const int frac = std::abs(db_x100 % 100);
+    std::wstring out = std::to_wstring(whole);
+    if (frac != 0) {
+        out += L'.';
+        if (frac < 10)
+            out += L'0';
+        out += std::to_wstring(frac);
+        while (!out.empty() && out.back() == L'0')
+            out.pop_back();
+    }
+    return out + L" dB";
+}
+
+// Temperature in tenths of a degree C (-1 = unavailable): "57°C", "57.5°C", "--".
+std::wstring format_temp_deci(int deci)
+{
+    if (deci < 0)
+        return L"--";
+    std::wstring out = std::to_wstring(deci / 10);
+    const int frac = deci % 10;
+    if (frac != 0) {
+        out += L'.';
+        out += static_cast<wchar_t>(L'0' + frac);
+    }
+    return out + L"\u00B0C";
+}
+
+bool same_link_state(const LightLinkState& a, const LightLinkState& b)
+{
+    if (a.count != b.count)
+        return false;
+    for (int i = 0; i < a.count; ++i) {
+        if (std::strcmp(a.fields[i].key, b.fields[i].key) != 0 ||
+            std::strcmp(a.fields[i].value, b.fields[i].value) != 0)
+            return false;
+    }
+    return true;
+}
+
+constexpr COLORREF kNoEdge = 0xFFFFFFFFu;
+
+// Brings hwnd to the foreground even when the caller does not own the current
+// foreground window (e.g. after a tray click or a second-instance handoff).
+void force_foreground(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return;
+    const HWND foreground = GetForegroundWindow();
+    if (foreground == hwnd)
+        return;
+    const DWORD foreground_tid = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+    const DWORD current_tid = GetCurrentThreadId();
+    bool attached = false;
+    if (foreground_tid && foreground_tid != current_tid)
+        attached = AttachThreadInput(current_tid, foreground_tid, TRUE) != FALSE;
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    if (attached)
+        AttachThreadInput(current_tid, foreground_tid, FALSE);
+    if (GetForegroundWindow() != hwnd) {
+        using SwitchToThisWindowFn = void(WINAPI*)(HWND, BOOL);
+        static SwitchToThisWindowFn switch_fn = []() -> SwitchToThisWindowFn {
+            HMODULE user32 = GetModuleHandleW(L"user32.dll");
+            if (!user32)
+                return nullptr;
+            return reinterpret_cast<SwitchToThisWindowFn>(
+                reinterpret_cast<void*>(GetProcAddress(user32, "SwitchToThisWindow")));
+        }();
+        if (switch_fn)
+            switch_fn(hwnd, TRUE);
+    }
+}
+
+} // namespace
+
+LRESULT CALLBACK MainWindow::wnd_proc_static(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        auto* self = static_cast<MainWindow*>(cs->lpCreateParams);
+        self->hwnd_ = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self)
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    return self->wnd_proc(msg, wp, lp);
+}
+
+LRESULT CALLBACK MainWindow::quick_proc_static(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        auto* self = static_cast<MainWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self)
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    return self->quick_proc(msg, wp, lp);
+}
+
+LRESULT CALLBACK MainWindow::splash_proc_static(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        auto* self = static_cast<MainWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self)
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    return self->splash_proc(msg, wp, lp);
+}
+
+MainWindow::MainWindow(HINSTANCE instance, const std::wstring& initial_page) : instance_(instance), icons_(instance)
+{
+    settings_ = platform::load_settings();
+    settings_.start_with_windows = platform::autostart_enabled();
+    theme_ = load_theme(0);
+    dpi_ = 96;
+    fonts_ = make_suite_fonts(dpi_);
+
+    if (initial_page == L"settings") {
+        page_ = Page::Settings;
+    } else if (initial_page == L"home") {
+        page_ = Page::Home;
+    } else if (!initial_page.empty()) {
+        const core::AppId id = core::app_from_key(initial_page);
+        if (id != core::AppId::Count) {
+            page_ = Page::App;
+            page_app_ = static_cast<int>(id);
+        }
+    }
+    for (auto& app : apps_)
+        app = AppState{};
+}
+
+MainWindow::~MainWindow()
+{
+    if (job_thread_.joinable())
+        job_thread_.detach();
+}
+
+void MainWindow::register_classes()
+{
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = wnd_proc_static;
+    wc.hInstance = instance_;
+    wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(AppIcons::kSuite));
+    wc.hIconSm = wc.hIcon;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kWindowClass;
+    RegisterClassExW(&wc);
+
+    WNDCLASSEXW qc{};
+    qc.cbSize = sizeof(qc);
+    qc.style = CS_DROPSHADOW | CS_HREDRAW | CS_VREDRAW;
+    qc.lpfnWndProc = quick_proc_static;
+    qc.hInstance = instance_;
+    qc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    qc.lpszClassName = kQuickClass;
+    RegisterClassExW(&qc);
+
+    WNDCLASSEXW sc{};
+    sc.cbSize = sizeof(sc);
+    sc.style = CS_DROPSHADOW | CS_HREDRAW | CS_VREDRAW;
+    sc.lpfnWndProc = splash_proc_static;
+    sc.hInstance = instance_;
+    sc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    sc.lpszClassName = kSplashClass;
+    RegisterClassExW(&sc);
+
+    if (!taskbar_created_msg_)
+        taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
+}
+
+void MainWindow::reload_theme_fonts()
+{
+    theme_ = load_theme(0);
+    fonts_ = make_suite_fonts(dpi_);
+    if (hwnd_)
+        apply_window_theme(hwnd_, theme_);
+}
+
+void MainWindow::apply_initial_layout()
+{
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    const DWORD ex = WS_EX_APPWINDOW;
+    RECT rc{ 0, 0, S(kClientW), S(kClientH) };
+    AdjustWindowRectEx(&rc, style, FALSE, ex);
+    const int win_w = rc.right - rc.left;
+    const int win_h = rc.bottom - rc.top;
+
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int x = work.left + ((work.right - work.left) - win_w) / 2;
+    int y = work.top + ((work.bottom - work.top) - win_h) / 2;
+    if (y < work.top)
+        y = work.top;
+    SetWindowPos(hwnd_, nullptr, x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+HWND MainWindow::create_quick_window()
+{
+    HWND q = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kQuickClass, L"LightSuite", WS_POPUP, 0, 0, 10, 10,
+                             hwnd_, nullptr, instance_, this);
+    return q;
+}
+
+bool MainWindow::create(bool start_minimized)
+{
+    start_minimized_ = start_minimized;
+    register_classes();
+
+    dpi_ = static_cast<int>(GetDpiForSystem());
+    if (dpi_ < 96)
+        dpi_ = 96;
+    fonts_ = make_suite_fonts(dpi_);
+    theme_ = load_theme(0);
+
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    const DWORD ex = WS_EX_APPWINDOW;
+    RECT rc{ 0, 0, S(kClientW), S(kClientH) };
+    AdjustWindowRectEx(&rc, style, FALSE, ex);
+    const int win_w = rc.right - rc.left;
+    const int win_h = rc.bottom - rc.top;
+
+    hwnd_ = CreateWindowExW(ex, kWindowClass, L"LightSuite v" LIGHTSUITE_VERSION_WIDE, style, 0, 0, win_w, win_h,
+                            nullptr, nullptr, instance_, this);
+    if (!hwnd_)
+        return false;
+    apply_initial_layout();
+    apply_window_theme(hwnd_, theme_);
+
+    quick_hwnd_ = create_quick_window();
+
+    refresh_installed();
+    // Silent background at startup: installed apps whose exe carries --silent
+    // are raised invisibly before the window appears, so the suite opens with
+    // their live state ready. Apps that are not installed simply stay as
+    // Install cards; older builds without --silent are left closed rather than
+    // opened visibly.
+    bool wait_for_apps = false;
+    if (settings_.start_mode != core::StartMode::Off) {
+        const bool minimized_mode = settings_.start_mode == core::StartMode::Minimized;
+        for (int i = 0; i < kAppCount; ++i) {
+            const AppState& a = apps_[i];
+            if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
+                continue;
+            if (minimized_mode || !a.installed.running) {
+                startup_wait_[static_cast<size_t>(i)] = true;
+                if (minimized_mode)
+                    minimize_phase_[static_cast<size_t>(i)] = 1;
+                wait_for_apps = true;
+            }
+        }
+    }
+    poll_links(); // launches the pending silent apps and reads existing state
+    rebuild_hot();
+    update_tray_tip();
+
+    if (!start_minimized_) {
+        if (wait_for_apps)
+            show_startup_splash();
+        else {
+            ShowWindow(hwnd_, SW_SHOWNORMAL);
+            force_foreground(hwnd_);
+            UpdateWindow(hwnd_);
+        }
+    }
+    return true;
+}
+
+void MainWindow::start_initial_checks()
+{
+    start_check(false, settings_.check_updates_on_start);
+}
+
+void MainWindow::show_main(int page_code)
+{
+    if (page_code == kShowHome) {
+        page_ = Page::Home;
+    } else if (page_code == kShowSettings) {
+        page_ = Page::Settings;
+    } else if (page_code >= kShowAppBase && page_code < kShowAppBase + kAppCount) {
+        page_ = Page::App;
+        page_app_ = page_code - kShowAppBase;
+    }
+    // Opening the main window always dismisses the quick panel (and any
+    // startup splash still waiting on background apps).
+    if (splash_hwnd_)
+        finish_startup_splash();
+    hide_quick_panel();
+    confirm_uninstall_ = false;
+    confirm_mon_reset_ = false;
+    confirm_apm_reset_ = false;
+    confirm_apo_discard_ = false;
+    confirm_cleaner_boost_ = false;
+    hover_ = Key{};
+    pressed_ = Key{};
+    if (IsIconic(hwnd_))
+        ShowWindow(hwnd_, SW_RESTORE);
+    else
+        ShowWindow(hwnd_, SW_SHOW);
+    force_foreground(hwnd_);
+    refresh_installed();
+    rebuild_hot();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::quit_app()
+{
+    if (busy()) {
+        show_main(kShowDefault);
+        set_notice(L"Wait for the current task to finish before quitting.", true);
+        return;
+    }
+    shutting_down_ = true;
+    DestroyWindow(hwnd_);
+}
+
+// ------------------------------------------------------------------ state ----
+
+void MainWindow::refresh_installed()
+{
+    for (int i = 0; i < kAppCount; ++i) {
+        const core::AppInfo& info = core::app_info(static_cast<core::AppId>(i));
+        apps_[i].installed = platform::detect_installed(info);
+        background_caps_[static_cast<size_t>(i)] =
+            apps_[i].installed.installed ? platform::app_background_caps(info, apps_[i].installed) : 0;
+    }
+    recompute_update_flags();
+    rebuild_hot();
+    update_tray_tip();
+}
+
+void MainWindow::recompute_update_flags()
+{
+    for (int i = 0; i < kAppCount; ++i) {
+        AppState& st = apps_[i];
+        st.update_available = false;
+        if (!st.installed.installed || !st.release_ok)
+            continue;
+        core::Version have;
+        core::Version latest = st.release.version;
+        if (!core::parse_version(st.installed.version, have) ||
+            (!latest.major && !latest.minor && !latest.patch))
+            continue;
+        st.update_available = core::compare_versions(have, latest) < 0;
+    }
+}
+
+bool MainWindow::release_ready(const AppState& st) const
+{
+    return st.release_ok && core::pick_install_asset(st.release) != nullptr;
+}
+
+int MainWindow::installed_count() const
+{
+    int n = 0;
+    for (const auto& a : apps_)
+        n += a.installed.installed ? 1 : 0;
+    return n;
+}
+
+int MainWindow::update_count() const
+{
+    int n = 0;
+    for (const auto& a : apps_)
+        n += a.update_available ? 1 : 0;
+    return n;
+}
+
+int MainWindow::missing_count() const
+{
+    return kAppCount - installed_count();
+}
+
+bool MainWindow::missing_ready() const
+{
+    for (const auto& a : apps_) {
+        if (!a.installed.installed && !release_ready(a))
+            return false;
+    }
+    return true;
+}
+
+bool MainWindow::catalog_any() const
+{
+    for (const auto& a : apps_) {
+        if (a.release_ok)
+            return true;
+    }
+    return false;
+}
+
+bool MainWindow::catalog_all_ok() const
+{
+    for (const auto& a : apps_) {
+        if (!a.release_ok)
+            return false;
+    }
+    return true;
+}
+
+void MainWindow::set_notice(const std::wstring& text, bool error)
+{
+    notice_ = text;
+    notice_error_ = error;
+    notice_visible_ = true;
+    if (hwnd_)
+        SetTimer(hwnd_, 1, 8000, nullptr);
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_)
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::clear_notice()
+{
+    notice_visible_ = false;
+    notice_.clear();
+    if (hwnd_)
+        KillTimer(hwnd_, 1);
+}
+
+// ------------------------------------------------------------- LightLink ----
+
+void MainWindow::poll_links()
+{
+    bool changed = false;
+    const long long now = lightlink_now_ms();
+    for (int i = 0; i < kAppCount; ++i) {
+        const std::string key = wide_to_utf8(core::app_at(i).key);
+        LightLinkState st;
+        bool ok = lightlink_read_state(key.c_str(), &st);
+        if (ok) {
+            const long long updated = lightlink_get_int(&st, "updated", 0);
+            if (updated <= 0 || now - updated > 4000 || now < updated - 5000)
+                ok = false;
+        }
+        AppState& a = apps_[i];
+        if (ok != a.link.linked)
+            changed = true;
+        if (ok) {
+            if (!same_link_state(st, a.link.state)) {
+                a.link.state = st;
+                changed = true;
+            }
+            a.link.linked = true;
+        } else {
+            if (a.link.linked)
+                lightlink_state_clear(&a.link.state);
+            a.link.linked = false;
+        }
+        const bool running = a.link.linked ? true : platform::app_instance_running(core::app_at(i));
+        if (running != a.installed.running) {
+            a.installed.running = running;
+            changed = true;
+        }
+        const bool window_visible = running && platform::app_window_visible(core::app_at(i));
+        if (window_visible != a.window_visible) {
+            a.window_visible = window_visible;
+            changed = true;
+        }
+        if (!running || window_visible)
+            silent_running_[static_cast<size_t>(i)] = false;
+    }
+    // Start mode (default Off): installed apps that can start hidden are
+    // raised once per not-running spell, so the live controls work without
+    // opening their windows. Silent prefers --silent (else legacy
+    // --minimized), Minimized prefers --minimized/--tray (else --silent), Off
+    // is launcher-only. Open later shows the same process — never a second copy.
+    for (int i = 0; i < kAppCount; ++i) {
+        AppState& a = apps_[i];
+        if (a.installed.running) {
+            auto_silent_tried_[static_cast<size_t>(i)] = false;
+            continue;
+        }
+        if (settings_.start_mode == core::StartMode::Off)
+            continue;
+        if (auto_silent_tried_[static_cast<size_t>(i)] || busy() || checking_)
+            continue;
+        if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
+            continue;
+        auto_silent_tried_[static_cast<size_t>(i)] = true;
+        const bool prefer_silent = settings_.start_mode == core::StartMode::Silent;
+        const int caps = background_caps_[static_cast<size_t>(i)];
+        const bool uses_silent = (caps & 1) && (prefer_silent || !(caps & 2));
+        if (platform::launch_app_background(core::app_info(static_cast<core::AppId>(i)), a.installed,
+                                            prefer_silent))
+            silent_running_[static_cast<size_t>(i)] = uses_silent;
+    }
+    // Inline reset confirmations mirror the app panels: they cancel by
+    // themselves when the underlying action is no longer available.
+    const int apm_idx = static_cast<int>(core::AppId::Apm);
+    const int mon_idx = static_cast<int>(core::AppId::Monitor);
+    if (confirm_apm_reset_ && !link_bool(apm_idx, "session", false)) {
+        confirm_apm_reset_ = false;
+        changed = true;
+    }
+    if (confirm_mon_reset_ && link_int(mon_idx, "brightness", -1) < 0 &&
+        link_int(mon_idx, "contrast", -1) < 0) {
+        confirm_mon_reset_ = false;
+        changed = true;
+    }
+    const int apo_idx = static_cast<int>(core::AppId::Apo);
+    const int cln_idx = static_cast<int>(core::AppId::Cleaner);
+    if (confirm_apo_discard_ && !link_bool(apo_idx, "dirty", false)) {
+        confirm_apo_discard_ = false;
+        changed = true;
+    }
+    if (confirm_cleaner_boost_ && link_bool(cln_idx, "busy", false)) {
+        confirm_cleaner_boost_ = false;
+        changed = true;
+    }
+    if (!changed)
+        return;
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_) {
+        quick_rebuild_hot();
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::send_link_command(int app, const char* cmd)
+{
+    if (app < 0 || app >= kAppCount)
+        return;
+    const std::string key = wide_to_utf8(core::app_at(app).key);
+    if (!lightlink_send_command(key.c_str(), cmd, nullptr))
+        set_notice(L"Could not reach the app. Open the app and try again.", true);
+}
+
+void MainWindow::send_link_command_int(int app, const char* cmd, int value)
+{
+    if (app < 0 || app >= kAppCount)
+        return;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", value);
+    const std::string key = wide_to_utf8(core::app_at(app).key);
+    if (!lightlink_send_command(key.c_str(), cmd, buf))
+        set_notice(L"Could not reach the app. Open the app and try again.", true);
+}
+
+std::wstring MainWindow::link_str(int app, const char* key) const
+{
+    if (app < 0 || app >= kAppCount || !apps_[app].link.linked)
+        return std::wstring();
+    const char* v = lightlink_get_value(&apps_[app].link.state, key);
+    return v ? utf8_to_wide(v) : std::wstring();
+}
+
+int MainWindow::link_int(int app, const char* key, int fallback) const
+{
+    if (app < 0 || app >= kAppCount || !apps_[app].link.linked)
+        return fallback;
+    return static_cast<int>(lightlink_get_int(&apps_[app].link.state, key, fallback));
+}
+
+long long MainWindow::link_int64(int app, const char* key, long long fallback) const
+{
+    if (app < 0 || app >= kAppCount || !apps_[app].link.linked)
+        return fallback;
+    return lightlink_get_int(&apps_[app].link.state, key, fallback);
+}
+
+bool MainWindow::link_bool(int app, const char* key, bool fallback) const
+{
+    if (app < 0 || app >= kAppCount || !apps_[app].link.linked)
+        return fallback;
+    return lightlink_get_bool(&apps_[app].link.state, key, fallback ? 1 : 0) != 0;
+}
+
+bool MainWindow::link_has(int app, const char* key) const
+{
+    if (app < 0 || app >= kAppCount || !apps_[app].link.linked)
+        return false;
+    return lightlink_get_value(&apps_[app].link.state, key) != nullptr;
+}
+
+MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
+{
+    CtrlLayout cl;
+    if (app < 0 || app >= kAppCount)
+        return cl;
+    const AppState& st = apps_[app];
+    if (!st.installed.installed || !st.link.linked || page_ != Page::App || page_app_ != app)
+        return cl;
+    cl.visible = true;
+    cl.top = 84;
+
+    // The live card is a replica of the app's own 324 px tray quick panel
+    // in a left column; the suite info rows move to the right column (see
+    // paint_app_page). Geometry below mirrors each panel's row order and
+    // proportions, with suite chrome kept outside the panel card.
+    const int cx = kContentX;
+    const int cw = 324;
+    const int x0 = cx + 12;
+    const int right = cx + cw - 12;
+    auto add_btn = [&](int l, int t, int w, int h, const wchar_t* label, ButtonStyle style, Action action,
+                       bool enabled, const wchar_t* glyph = nullptr) {
+        CtrlBtn b;
+        b.r = RECT{ l, t, l + w, t + h };
+        b.label = label ? label : L"";
+        b.glyph = glyph;
+        b.style = style;
+        b.action = action;
+        b.enabled = enabled;
+        cl.btns.push_back(b);
+    };
+    switch (static_cast<core::AppId>(app)) {
+    case core::AppId::Apm: {
+        // Replica of the LightAPM tray quick panel: stats card (APM +
+        // session/keys/clicks, temps, CPU sensor), Show overlay switch,
+        // Reset session, Refresh, admin row, Open row last.
+        // The live state chip lives in the page header next to the title, so
+        // the replica starts straight with its stats card at the 12 px inset.
+        cl.h = 412;
+        auto add_row = [&](int ry, int rh, const wchar_t* label, const wchar_t* glyph, Action action) {
+            add_btn(x0, ry, right - x0, rh, label, ButtonStyle::Secondary, action, true, glyph);
+            cl.btns.back().is_row = true;
+        };
+        add_btn(right - 12 - 42, cl.top + 191, 42, 24, L"", ButtonStyle::Secondary, Action::ApmOverlay, true);
+        cl.btns.back().is_switch = true;
+        cl.btns.back().switch_on = link_bool(app, "overlay", false);
+        if (link_int(app, "sensor_state", -1) == 3)
+            add_btn(right - 12 - 64, cl.top + 146, 64, 24, L"Install", ButtonStyle::Primary,
+                    Action::ApmInstallSensor, true);
+        const int by = cl.top + 230;
+        if (confirm_apm_reset_) {
+            const int yes_w = 62, no_w = 62;
+            const int gx = right - yes_w - 8 - no_w;
+            add_btn(x0, by, gx - 8 - x0, 34, L"Are you sure?", ButtonStyle::Secondary, Action::None, false);
+            add_btn(gx, by, yes_w, 34, L"Yes", ButtonStyle::Primary, Action::ApmResetYes, true);
+            add_btn(gx + yes_w + 8, by, no_w, 34, L"No", ButtonStyle::Secondary, Action::ApmResetNo, true);
+        } else {
+            add_btn(x0, by, right - x0, 34, L"Reset session", ButtonStyle::Secondary,
+                    Action::ApmEndSession, link_bool(app, "session", false));
+        }
+        add_row(cl.top + 272, 34, L"Refresh", kGlyphRefresh, Action::ApmRefresh);
+        // Older builds publish no `elevated` field and ignore `run_admin`:
+        // hide the admin row entirely instead of showing a dead button, and
+        // close the gap so the Open row sits 8 px under Refresh.
+        const bool has_admin_row = link_has(app, "elevated");
+        if (has_admin_row && !link_bool(app, "elevated", false))
+            add_row(cl.top + 314, 34, L"Run as administrator", kGlyphWarning, Action::ApmRunAdmin);
+        const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
+        add_row(cl.top + (has_admin_row ? 356 : 314), 38, open_label.c_str(), kGlyphOpen, Action::OpenApp);
+        if (!has_admin_row)
+            cl.h -= 42;
+        break;
+    }
+    case core::AppId::Apo: {
+        // Replica of the LightAPO tray quick panel: EQ button, preset row,
+        // TONE sliders (label+value above the track, ranges from
+        // config_format.h: -30..30 dB, -20..20 dB, 20..200 Hz; values
+        // travel x100 for the dB sliders), Auto clip switch, Record/Pause,
+        // Discard changes, Refresh, Open row last. Slider internals are
+        // offset to 0..max; the offset is restored when the command is
+        // sent on mouse release (finish_slider_drag).
+        cl.h = 484;
+        auto add_row = [&](int ry, int rh, const wchar_t* label, const wchar_t* glyph, Action action) {
+            add_btn(x0, ry, right - x0, rh, label, ButtonStyle::Secondary, action, true, glyph);
+            cl.btns.back().is_row = true;
+        };
+        const bool enabled = link_bool(app, "enabled", true);
+        add_btn(x0, cl.top + 12, right - x0, 36, enabled ? L"EQ On" : L"EQ Off",
+                enabled ? ButtonStyle::Primary : ButtonStyle::Secondary, Action::ApoToggleEq, true);
+        const bool can_cycle = !link_has(app, "preset_count") || link_int(app, "preset_count", 0) > 1;
+        add_btn(right - 68, cl.top + 56, 30, 32, L"", ButtonStyle::Secondary, Action::ApoPresetPrev, can_cycle,
+                kGlyphChevronLeft);
+        add_btn(right - 30, cl.top + 56, 30, 32, L"", ButtonStyle::Secondary, Action::ApoPresetNext, can_cycle,
+                kGlyphChevronRight);
+        auto add_tone_slider = [&](int id, int track_top, bool has, int value, int maxv, const wchar_t* label,
+                                   const std::wstring& value_text) {
+            CtrlSlider s;
+            s.id = id;
+            s.r = RECT{ x0, track_top, right, track_top + 20 };
+            s.value = value;
+            s.max_value = maxv;
+            s.enabled = has;
+            s.label = label;
+            s.value_text = value_text;
+            cl.sliders.push_back(s);
+        };
+        const int preamp_x100 = link_int(app, "preamp_x100", 0);
+        const int bass_gain_x100 = link_int(app, "bass_gain_x100", 0);
+        const int bass_freq = link_int(app, "bass_freq", 100);
+        add_tone_slider(4, cl.top + 136, link_has(app, "preamp_x100"),
+                        std::max(0, std::min(6000, preamp_x100 + 3000)), 6000, L"Preamp",
+                        format_db_x100(preamp_x100));
+        add_tone_slider(5, cl.top + 180, link_has(app, "bass_gain_x100"),
+                        std::max(0, std::min(4000, bass_gain_x100 + 2000)), 4000, L"Bass gain",
+                        format_db_x100(bass_gain_x100));
+        add_tone_slider(6, cl.top + 224, link_has(app, "bass_freq"),
+                        std::max(0, std::min(180, bass_freq - 20)), 180, L"Bass freq",
+                        std::to_wstring(bass_freq) + L" Hz");
+        add_btn(right - 12 - 42, cl.top + 259, 42, 24, L"", ButtonStyle::Secondary, Action::ApoToggleAutoClip, true);
+        cl.btns.back().is_switch = true;
+        cl.btns.back().switch_on = link_bool(app, "auto_clip", false);
+        const int by = cl.top + 298;
+        const bool recording = link_bool(app, "recording", false);
+        const bool paused = link_bool(app, "recording_paused", false);
+        add_btn(x0, by, 146, 36, recording ? L"Stop" : L"Record",
+                recording ? ButtonStyle::Danger : ButtonStyle::Primary, Action::ApoRecord, true);
+        add_btn(x0 + 154, by, right - x0 - 154, 36, paused ? L"Resume" : L"Pause", ButtonStyle::Secondary,
+                Action::ApoRecordPause, recording);
+        const int dy = cl.top + 342;
+        if (confirm_apo_discard_) {
+            const int yes_w = 62, no_w = 62;
+            const int gx = right - yes_w - 8 - no_w;
+            add_btn(x0, dy, gx - 8 - x0, 36, L"Are you sure?", ButtonStyle::Secondary, Action::None, false);
+            add_btn(gx, dy, yes_w, 36, L"Yes", ButtonStyle::Primary, Action::ApoDiscardYes, true);
+            add_btn(gx + yes_w + 8, dy, no_w, 36, L"No", ButtonStyle::Secondary, Action::ApoDiscardNo, true);
+        } else {
+            add_btn(x0, dy, right - x0, 36, L"Discard changes", ButtonStyle::Secondary,
+                    Action::ApoDiscard, link_bool(app, "dirty", false));
+        }
+        add_row(cl.top + 386, 34, L"Refresh", kGlyphRefresh, Action::ApoRefresh);
+        const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
+        add_row(cl.top + 428, 38, open_label.c_str(), kGlyphOpen, Action::OpenApp);
+        break;
+    }
+    case core::AppId::Monitor: {
+        // Replica of the LightMonitor tray flyout: monitor card,
+        // Brightness/Contrast sliders (label+value above the track),
+        // Reset brightness & contrast, Refresh, Open row last.
+        cl.h = 336;
+        auto add_row = [&](int ry, int rh, const wchar_t* label, const wchar_t* glyph, Action action) {
+            add_btn(x0, ry, right - x0, rh, label, ButtonStyle::Secondary, action, true, glyph);
+            cl.btns.back().is_row = true;
+        };
+        auto add_slider = [&](int id, int track_top, bool enabled, int value, int maxv, const wchar_t* label,
+                              const std::wstring& value_text) {
+            CtrlSlider s;
+            s.id = id;
+            s.r = RECT{ x0, track_top, right, track_top + 20 };
+            s.value = value;
+            s.max_value = maxv;
+            s.enabled = enabled;
+            s.label = label;
+            s.value_text = value_text;
+            cl.sliders.push_back(s);
+        };
+        const int bri = link_int(app, "brightness", -1);
+        const int con = link_int(app, "contrast", -1);
+        add_slider(0, cl.top + 126, bri >= 0, bri, 100, L"Brightness", bri >= 0 ? std::to_wstring(bri) + L"%" : L"--");
+        add_slider(1, cl.top + 170, con >= 0, con, 100, L"Contrast", con >= 0 ? std::to_wstring(con) + L"%" : L"--");
+        const bool can_reset = bri >= 0 || con >= 0;
+        const int by = cl.top + 194;
+        if (confirm_mon_reset_) {
+            const int yes_w = 62, no_w = 62;
+            const int gx = right - yes_w - 8 - no_w;
+            add_btn(x0, by, gx - 8 - x0, 36, L"Are you sure?", ButtonStyle::Secondary, Action::None, false);
+            add_btn(gx, by, yes_w, 36, L"Yes", ButtonStyle::Primary, Action::MonResetYes, true);
+            add_btn(gx + yes_w + 8, by, no_w, 36, L"No", ButtonStyle::Secondary, Action::MonResetNo, true);
+        } else {
+            add_btn(x0, by, right - x0, 36, L"Reset brightness & contrast", ButtonStyle::Primary,
+                    Action::MonReset, can_reset);
+        }
+        add_row(cl.top + 238, 34, L"Refresh", kGlyphRefresh, Action::MonRefresh);
+        const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
+        add_row(cl.top + 280, 38, open_label.c_str(), kGlyphOpen, Action::OpenApp);
+        break;
+    }
+    case core::AppId::Music: {
+        // Replica of the LightMusic tray quick panel: Log volume /
+        // ReplayGain switches, now-playing card, centered transport,
+        // volume slider, Open row last. The live playback chip lives in the
+        // page header next to the title, so content starts at the 12 px inset.
+        cl.h = 262;
+        const bool playing = link_bool(app, "playing", false);
+        auto add_switch = [&](int sx, Action action, const char* field) {
+            const bool avail = link_has(app, field);
+            add_btn(sx, cl.top + 12, 42, 24, L"", ButtonStyle::Secondary, action, avail);
+            CtrlBtn& nb = cl.btns.back();
+            nb.is_switch = true;
+            nb.switch_on = avail && link_bool(app, field, false);
+        };
+        const int half_w = (right - x0 - 8) / 2;
+        add_switch(x0 + half_w - 42, Action::MusToggleLogVolume, "log_volume");
+        add_switch(right - 42, Action::MusToggleReplayGain, "replaygain_enabled");
+        // Centered transport group: prev / play-pause / next.
+        const int tw = 38 + 6 + 46 + 6 + 38;
+        int bx = x0 + (right - x0 - tw) / 2;
+        const int by = cl.top + 120;
+        add_btn(bx, by, 38, 40, L"", ButtonStyle::Secondary, Action::MusPrev, true, kGlyphPrev);
+        bx += 44;
+        add_btn(bx, by, 46, 40, L"", ButtonStyle::Primary, Action::MusPlayPause, true,
+                playing ? kGlyphPause : kGlyphPlay);
+        bx += 52;
+        add_btn(bx, by, 38, 40, L"", ButtonStyle::Secondary, Action::MusNext, true, kGlyphNext);
+        const int vol = std::max(0, std::min(100, link_int(app, "volume", 0)));
+        CtrlSlider vs;
+        vs.id = 2;
+        vs.r = RECT{ x0 + 28, cl.top + 174, right - 52, cl.top + 194 };
+        vs.value = vol;
+        vs.max_value = 100;
+        vs.enabled = true;
+        vs.label = L"Volume";
+        vs.value_text = std::to_wstring(vol) + L"%";
+        cl.sliders.push_back(vs);
+        const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
+        add_btn(x0, cl.top + 206, right - x0, 38, open_label.c_str(), ButtonStyle::Secondary,
+                Action::OpenApp, true, kGlyphOpen);
+        cl.btns.back().is_row = true;
+        break;
+    }
+    case core::AppId::Cleaner: {
+        // Replica of the Cleaner tray flyout: PC boost card (memory usage,
+        // temporary files), Boost button, Analyze now row, Open row last.
+        cl.h = 302;
+        auto add_row = [&](int ry, int rh, const wchar_t* label, const wchar_t* glyph, Action action, bool enabled) {
+            add_btn(x0, ry, right - x0, rh, label, ButtonStyle::Secondary, action, enabled, glyph);
+            cl.btns.back().is_row = true;
+        };
+        const bool busy_now = link_bool(app, "busy", false);
+        const int by = cl.top + 160;
+        if (confirm_cleaner_boost_) {
+            const int yes_w = 62, no_w = 62;
+            const int gx = right - yes_w - 8 - no_w;
+            add_btn(x0, by, gx - 8 - x0, 36, L"Are you sure?", ButtonStyle::Secondary, Action::None, false);
+            add_btn(gx, by, yes_w, 36, L"Yes", ButtonStyle::Primary, Action::CleanerBoostYes, true);
+            add_btn(gx + yes_w + 8, by, no_w, 36, L"No", ButtonStyle::Secondary, Action::CleanerBoostNo, true);
+        } else {
+            add_btn(x0, by, right - x0, 36, L"Boost", ButtonStyle::Primary, Action::CleanerBoost, !busy_now);
+        }
+        add_row(cl.top + 204, 34, L"Analyze now", kGlyphSearch, Action::CleanerAnalyze, !busy_now);
+        const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
+        add_row(cl.top + 246, 38, open_label.c_str(), kGlyphOpen, Action::OpenApp, true);
+        break;
+    }
+    default:
+        cl.visible = false;
+        break;
+    }
+    return cl;
+}
+
+MainWindow::AppLayout MainWindow::compute_app_layout(int app) const
+{
+    AppLayout lay;
+    const CtrlLayout cl = compute_controls(app);
+    if (cl.visible) {
+        // Two columns: panel replica on the left, info rows on the right
+        // starting at the same top as the panel card.
+        lay.controls_top = cl.top;
+        lay.controls_h = cl.h;
+        lay.rows_top = cl.top;
+        lay.about_top = -1;
+    } else {
+        lay.rows_top = 100;
+        lay.about_top = -1;
+    }
+    return lay;
+}
+
+int MainWindow::slider_display_value(const CtrlSlider& slider) const
+{
+    if (drag_slider_ == slider.id)
+        return drag_value_;
+    return slider.value;
+}
+
+int MainWindow::slider_value_from_x(int id, int lx) const
+{
+    if (id < 0 || id >= kSliderCount || !slider_active_[id])
+        return 0;
+    const RECT& r = slider_rect_[id];
+    const int maxv = slider_max_[id];
+    if (maxv <= 0 || r.right <= r.left)
+        return 0;
+    double t = static_cast<double>(lx - r.left) / static_cast<double>(r.right - r.left);
+    t = std::max(0.0, std::min(1.0, t));
+    return static_cast<int>(std::llround(t * maxv));
+}
+
+void MainWindow::begin_slider_drag(int id, int lx)
+{
+    if (id < 0 || id >= kSliderCount || !slider_active_[id])
+        return;
+    drag_slider_ = id;
+    drag_value_ = slider_value_from_x(id, lx);
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::finish_slider_drag()
+{
+    if (drag_slider_ < 0)
+        return;
+    const int id = drag_slider_;
+    const int value = drag_value_;
+    drag_slider_ = -1;
+    const int app = page_app_;
+    if (id == 0)
+        send_link_command_int(app, "brightness_set", value);
+    else if (id == 1)
+        send_link_command_int(app, "contrast_set", value);
+    else if (id == 2)
+        send_link_command_int(app, "volume_set", value);
+    else if (id == 3)
+        send_link_command_int(app, "seek", value);
+    else if (id == 4)
+        send_link_command_int(app, "preamp_set", value - 3000);
+    else if (id == 5)
+        send_link_command_int(app, "bass_gain_set", value - 2000);
+    else if (id == 6)
+        send_link_command_int(app, "bass_freq_set", value + 20);
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::clear_slider_state()
+{
+    drag_slider_ = -1;
+    drag_value_ = 0;
+}
+
+// ------------------------------------------------------------- release check --
+
+void MainWindow::start_check(bool force, bool allow_network)
+{
+    if (checking_)
+        return;
+    checking_ = true;
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_)
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+    const HWND hwnd = hwnd_;
+    std::thread([hwnd, force, allow_network]() { check_worker(hwnd, force, allow_network); }).detach();
+}
+
+void MainWindow::check_worker(HWND hwnd, bool force, bool allow_network)
+{
+    const int count = core::app_count();
+    for (int i = 0; i < count; ++i) {
+        const core::AppInfo& info = core::app_at(i);
+        std::string raw;
+        bool got = false;
+        if (!force && platform::read_release_cache(info.repo, 6 * 3600, raw))
+            got = !raw.empty();
+        if (!got && allow_network) {
+            const std::wstring url = std::wstring(L"https://api.github.com/repos/LightSuite/") + info.repo +
+                                     L"/releases/latest";
+            std::string body;
+            std::wstring err;
+            if (platform::http_get_text(url, body, err)) {
+                raw = body;
+                platform::write_release_cache(info.repo, body);
+                got = true;
+            }
+        }
+        if (!got && force && platform::read_release_cache(info.repo, 0, raw))
+            got = !raw.empty();
+
+        auto* result = new CheckResult();
+        result->index = i;
+        if (got) {
+            result->release = core::parse_release_json(raw);
+            result->ok = result->release.valid;
+            if (!result->ok)
+                result->error = L"Invalid release data.";
+        } else {
+            result->error = L"Release information unavailable.";
+        }
+        if (!PostMessageW(hwnd, WM_APP_RELEASE, 0, reinterpret_cast<LPARAM>(result)))
+            delete result;
+    }
+    PostMessageW(hwnd, WM_APP_CHECK_DONE, 0, 0);
+}
+
+void MainWindow::on_release_result(CheckResult* result)
+{
+    if (!result)
+        return;
+    const int idx = result->index;
+    if (idx >= 0 && idx < kAppCount) {
+        AppState& st = apps_[idx];
+        st.release = result->release;
+        st.release_ok = result->ok && result->release.valid;
+        st.release_error = !st.release_ok;
+        st.release_message = result->error;
+        st.update_available = false;
+        recompute_update_flags();
+    }
+    delete result;
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_) {
+        quick_rebuild_hot();
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+    }
+    update_tray_tip();
+}
+
+void MainWindow::on_check_done()
+{
+    checking_ = false;
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_) {
+        quick_rebuild_hot();
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+    }
+    update_tray_tip();
+}
+
+// -------------------------------------------------------------------- jobs ---
+
+void MainWindow::start_install_queue(std::vector<int> queue, bool updating)
+{
+    if (busy())
+        return;
+    std::vector<int> plan;
+    for (int idx : queue) {
+        if (idx < 0 || idx >= kAppCount)
+            continue;
+        const AppState& st = apps_[idx];
+        if (!release_ready(st))
+            continue;
+        if (updating) {
+            if (!st.update_available)
+                continue;
+        } else {
+            if (st.installed.installed)
+                continue;
+        }
+        plan.push_back(idx);
+    }
+    if (plan.empty()) {
+        set_notice(L"Nothing to install right now. Check for updates and try again.", true);
+        return;
+    }
+    batch_active_ = true;
+    batch_updating_ = updating;
+    batch_total_ = static_cast<int>(plan.size());
+    batch_done_ = 0;
+    job_queue_ = std::move(plan);
+    notice_visible_ = false;
+    clear_notice();
+    rebuild_hot();
+    start_next_queued();
+}
+
+void MainWindow::start_next_queued()
+{
+    while (true) {
+        if (job_queue_.empty()) {
+            finish_batch();
+            return;
+        }
+        const int idx = job_queue_.front();
+        job_queue_.erase(job_queue_.begin());
+        AppState& st = apps_[idx];
+        const bool still = batch_updating_ ? st.update_available : !st.installed.installed;
+        if (!still || !release_ready(st))
+            continue;
+        start_install_job(idx, batch_updating_);
+        return;
+    }
+}
+
+void MainWindow::finish_batch()
+{
+    const bool was_updating = batch_updating_;
+    const int done = batch_done_;
+    batch_active_ = false;
+    batch_updating_ = false;
+    batch_total_ = 0;
+    batch_done_ = 0;
+    job_queue_.clear();
+    if (done > 0) {
+        if (was_updating)
+            set_notice(std::to_wstring(done) + (done == 1 ? L" app updated." : L" apps updated."), false);
+        else
+            set_notice(std::to_wstring(done) + (done == 1 ? L" app installed." : L" apps installed."), false);
+    }
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_) {
+        quick_rebuild_hot();
+        show_quick_panel();
+    }
+}
+
+void MainWindow::start_install_job(int app, bool updating)
+{
+    if (job_active_)
+        return;
+    const core::AppInfo info = core::app_info(static_cast<core::AppId>(app));
+    const core::ReleaseAsset* asset = core::pick_install_asset(apps_[app].release);
+    if (!asset) {
+        batch_active_ = false;
+        job_queue_.clear();
+        set_notice(L"Release information is unavailable.", true);
+        return;
+    }
+    const core::ReleaseAsset asset_copy = *asset;
+
+    job_active_ = true;
+    job_type_ = JobType::Install;
+    job_index_ = app;
+    job_was_update_ = updating;
+    job_percent_ = -1;
+    job_status_ = L"Preparing download\u2026";
+    job_cancel_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        shared_status_ = job_status_;
+        shared_percent_ = -1;
+        shared_outcome_ = JobOutcome{};
+    }
+    clear_notice();
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_) {
+        quick_rebuild_hot();
+        show_quick_panel();
+    }
+
+    job_thread_ = std::thread([this, info, asset_copy]() {
+        platform::JobCallbacks cb;
+        cb.progress = [this](const std::wstring& status, int percent) {
+            {
+                std::lock_guard<std::mutex> lock(job_mutex_);
+                shared_status_ = status;
+                shared_percent_ = percent;
+            }
+            if (hwnd_)
+                PostMessageW(hwnd_, WM_APP_JOB_UPDATE, 0, 0);
+        };
+        cb.canceled = [this]() { return job_cancel_.load(); };
+        const platform::JobResult r = platform::install_release(info, asset_copy, cb);
+        {
+            std::lock_guard<std::mutex> lock(job_mutex_);
+            shared_outcome_.ok = r.ok;
+            shared_outcome_.canceled = r.canceled;
+            shared_outcome_.message = r.message;
+            shared_outcome_.index = static_cast<int>(info.id);
+            shared_outcome_.type = JobType::Install;
+        }
+        if (hwnd_)
+            PostMessageW(hwnd_, WM_APP_JOB_DONE, 0, 0);
+    });
+}
+
+void MainWindow::start_uninstall_job(int app)
+{
+    if (busy())
+        return;
+    const core::AppInfo info = core::app_info(static_cast<core::AppId>(app));
+    const platform::InstalledInfo inst = apps_[app].installed;
+    job_active_ = true;
+    job_type_ = JobType::Uninstall;
+    job_index_ = app;
+    job_was_update_ = false;
+    job_percent_ = -1;
+    job_status_ = L"Uninstalling " + std::wstring(info.name) + L"\u2026";
+    job_cancel_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        shared_status_ = job_status_;
+        shared_percent_ = -1;
+        shared_outcome_ = JobOutcome{};
+    }
+    clear_notice();
+    rebuild_hot();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_) {
+        quick_rebuild_hot();
+        show_quick_panel();
+    }
+
+    job_thread_ = std::thread([this, info, inst]() {
+        platform::JobCallbacks cb;
+        cb.progress = [this](const std::wstring& status, int percent) {
+            {
+                std::lock_guard<std::mutex> lock(job_mutex_);
+                shared_status_ = status;
+                shared_percent_ = percent;
+            }
+            if (hwnd_)
+                PostMessageW(hwnd_, WM_APP_JOB_UPDATE, 0, 0);
+        };
+        cb.canceled = []() { return false; };
+        const platform::JobResult r = platform::uninstall_app(info, inst, cb);
+        {
+            std::lock_guard<std::mutex> lock(job_mutex_);
+            shared_outcome_.ok = r.ok;
+            shared_outcome_.canceled = r.canceled;
+            shared_outcome_.message = r.message;
+            shared_outcome_.index = static_cast<int>(info.id);
+            shared_outcome_.type = JobType::Uninstall;
+        }
+        if (hwnd_)
+            PostMessageW(hwnd_, WM_APP_JOB_DONE, 0, 0);
+    });
+}
+
+void MainWindow::on_job_update_message()
+{
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        job_status_ = shared_status_;
+        job_percent_ = shared_percent_;
+    }
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_)
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_job_done_message()
+{
+    if (job_thread_.joinable())
+        job_thread_.join();
+    JobOutcome outcome;
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        outcome = shared_outcome_;
+    }
+    const int idx = outcome.index;
+    const bool was_update = job_was_update_;
+    job_active_ = false;
+    job_type_ = JobType::None;
+    job_percent_ = -1;
+    job_status_.clear();
+    job_cancel_.store(false);
+    confirm_uninstall_ = false;
+
+    refresh_installed();
+
+    if (outcome.ok) {
+        if (outcome.type == JobType::Install) {
+            if (idx >= 0 && idx < kAppCount) {
+                const core::AppInfo& info = core::app_info(static_cast<core::AppId>(idx));
+                std::wstring ver = apps_[idx].release_ok ? core::format_version(apps_[idx].release.version) : L"";
+                if (batch_active_) {
+                    batch_done_++;
+                    if (!job_queue_.empty()) {
+                        start_next_queued();
+                    } else {
+                        finish_batch();
+                    }
+                } else {
+                    std::wstring text = std::wstring(info.name);
+                    if (was_update) {
+                        text += L" updated";
+                        if (!ver.empty())
+                            text += L" to v" + ver;
+                    } else {
+                        if (!ver.empty())
+                            text += L" v" + ver;
+                        text += L" installed";
+                    }
+                    text += L".";
+                    set_notice(text, false);
+                }
+            }
+        } else if (outcome.type == JobType::Uninstall) {
+            batch_active_ = false;
+            job_queue_.clear();
+            if (idx >= 0 && idx < kAppCount) {
+                const core::AppInfo& info = core::app_info(static_cast<core::AppId>(idx));
+                set_notice(std::wstring(info.name) + L" was uninstalled.", false);
+            }
+        }
+    } else {
+        if (batch_active_ || outcome.type == JobType::Install) {
+            batch_active_ = false;
+            batch_updating_ = false;
+            batch_total_ = 0;
+            batch_done_ = 0;
+            job_queue_.clear();
+        }
+        std::wstring message = outcome.canceled ? L"Download canceled." : outcome.message;
+        if (message.empty())
+            message = L"The operation failed.";
+        set_notice(message, true);
+    }
+
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_) {
+        quick_rebuild_hot();
+        show_quick_panel();
+    }
+    update_tray_tip();
+}
+
+// ---------------------------------------------------------------- actions ----
+
+void MainWindow::activate_app_primary(int app)
+{
+    if (app < 0 || app >= kAppCount)
+        return;
+    AppState& st = apps_[app];
+    if (st.update_available) {
+        start_install_queue({ app }, true);
+    } else if (st.installed.installed) {
+        const core::AppInfo& info = core::app_info(static_cast<core::AppId>(app));
+        if (st.window_visible) {
+            // App window is open: the card/header action closes it.
+            if (!platform::close_app(info))
+                set_notice(std::wstring(L"Could not close ") + info.name + L".", true);
+        } else if (platform::launch_app(info, st.installed)) {
+            silent_running_[static_cast<size_t>(app)] = false;
+        } else {
+            set_notice(std::wstring(L"Could not open ") + info.name + L".", true);
+        }
+    } else if (release_ready(st)) {
+        start_install_queue({ app }, false);
+    } else {
+        set_notice(L"Release information is not available yet. Check for updates and try again.", true);
+    }
+}
+
+void MainWindow::toggle_setting(bool startup)
+{
+    if (startup) {
+        const bool want = !settings_.start_with_windows;
+        if (!platform::set_autostart(want)) {
+            set_notice(L"Could not update the Windows startup entry.", true);
+            return;
+        }
+        settings_.start_with_windows = want;
+        platform::save_settings(settings_);
+    } else {
+        settings_.check_updates_on_start = !settings_.check_updates_on_start;
+        platform::save_settings(settings_);
+    }
+    rebuild_hot();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::set_start_mode(core::StartMode mode)
+{
+    if (settings_.start_mode == mode)
+        return;
+    settings_.start_mode = mode;
+    platform::save_settings(settings_);
+    // Re-arm the auto-start and convert apps already running from a previous
+    // mode, with the same loading splash as a startup sweep.
+    auto_silent_tried_.fill(false);
+    startup_wait_.fill(false);
+    minimize_phase_.fill(0);
+    for (int i = 0; i < kAppCount; ++i) {
+        AppState& a = apps_[i];
+        if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
+            continue;
+        if (mode == core::StartMode::Silent) {
+            // Running apps that are not silent (tray/visible) are restarted
+            // into their invisible --silent mode.
+            if (a.installed.running && !silent_running_[static_cast<size_t>(i)]) {
+                if (platform::terminate_app(core::app_info(static_cast<core::AppId>(i)))) {
+                    a.installed.running = false;
+                    a.window_visible = false;
+                    a.link.linked = false;
+                    lightlink_state_clear(&a.link.state);
+                    silent_running_[static_cast<size_t>(i)] = false;
+                }
+            }
+            if (!a.installed.running)
+                startup_wait_[static_cast<size_t>(i)] = true;
+        } else if (mode == core::StartMode::Minimized) {
+            // Every installed app ends up running minimized (tray + minimized
+            // taskbar window), including apps that were silent until now.
+            startup_wait_[static_cast<size_t>(i)] = true;
+            minimize_phase_[static_cast<size_t>(i)] = 1;
+        }
+    }
+    if (mode != core::StartMode::Off) {
+        poll_links(); // launches closed apps (silent or minimized)
+        bool any_wait = false;
+        for (int i = 0; i < kAppCount; ++i)
+            any_wait = any_wait || startup_wait_[static_cast<size_t>(i)];
+        const bool main_open = !start_minimized_ && hwnd_ && IsWindowVisible(hwnd_);
+        if (any_wait && main_open)
+            show_startup_splash();
+        else
+            startup_wait_.fill(false);
+    }
+    rebuild_hot();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_)
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::activate(const Hot& hot)
+{
+    if (busy() && hot.action != Action::CancelJob && hot.action != Action::NavHome && hot.action != Action::NavApp &&
+        hot.action != Action::NavSettings) {
+        // While a job is active only navigation and cancel are accepted; hots
+        // for other actions are not registered anyway.
+    }
+    switch (hot.action) {
+    case Action::NavHome:
+        page_ = Page::Home;
+        confirm_uninstall_ = false;
+        confirm_mon_reset_ = false;
+        confirm_apm_reset_ = false;
+        confirm_apo_discard_ = false;
+        confirm_cleaner_boost_ = false;
+        hover_ = Key{};
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case Action::NavApp:
+    case Action::CardOpen:
+        if (hot.arg >= 0 && hot.arg < kAppCount) {
+            page_ = Page::App;
+            page_app_ = hot.arg;
+            confirm_uninstall_ = false;
+            confirm_mon_reset_ = false;
+            confirm_apm_reset_ = false;
+            confirm_apo_discard_ = false;
+            confirm_cleaner_boost_ = false;
+            hover_ = Key{};
+            pressed_ = Key{};
+            clear_slider_state();
+            rebuild_hot();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        break;
+    case Action::NavSettings:
+        page_ = Page::Settings;
+        confirm_uninstall_ = false;
+        confirm_mon_reset_ = false;
+        confirm_apm_reset_ = false;
+        confirm_apo_discard_ = false;
+        confirm_cleaner_boost_ = false;
+        hover_ = Key{};
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case Action::HeroPrimary: {
+        if (busy())
+            break;
+        const int updates = update_count();
+        const int missing = missing_count();
+        if (updates > 0) {
+            std::vector<int> queue;
+            for (int i = 0; i < kAppCount; ++i) {
+                if (apps_[i].update_available)
+                    queue.push_back(i);
+            }
+            start_install_queue(queue, true);
+        } else if (missing > 0) {
+            if (missing_ready() && !checking_) {
+                std::vector<int> queue;
+                for (int i = 0; i < kAppCount; ++i) {
+                    if (!apps_[i].installed.installed)
+                        queue.push_back(i);
+                }
+                start_install_queue(queue, false);
+            } else if (!checking_) {
+                start_check(true, true);
+            }
+        } else if (!checking_) {
+            start_check(true, true);
+        }
+        break;
+    }
+    case Action::CheckUpdates:
+        if (!checking_ && !busy())
+            start_check(true, true);
+        break;
+    case Action::CardAction:
+        activate_app_primary(hot.arg);
+        break;
+    case Action::OpenApp:
+        if (hot.arg >= 0 && hot.arg < kAppCount && apps_[hot.arg].installed.installed) {
+            if (platform::launch_app(core::app_info(static_cast<core::AppId>(hot.arg)), apps_[hot.arg].installed))
+                silent_running_[static_cast<size_t>(hot.arg)] = false;
+            else
+                set_notice(L"Could not open the application.", true);
+        }
+        break;
+    case Action::CloseApp:
+        if (hot.arg >= 0 && hot.arg < kAppCount && apps_[hot.arg].installed.installed) {
+            if (!platform::close_app(core::app_info(static_cast<core::AppId>(hot.arg))))
+                set_notice(L"Could not close the application.", true);
+        }
+        break;
+    case Action::InstallApp:
+        start_install_queue({ hot.arg }, false);
+        break;
+    case Action::UpdateApp:
+        start_install_queue({ hot.arg }, true);
+        break;
+    case Action::OpenFolder:
+        if (hot.arg >= 0 && hot.arg < kAppCount) {
+            const std::wstring& dir = apps_[hot.arg].installed.install_dir;
+            if (!dir.empty() && !platform::shell_open(dir))
+                set_notice(L"Could not open the install folder.", true);
+        }
+        break;
+    case Action::OpenRelease:
+        if (hot.arg >= 0 && hot.arg < kAppCount) {
+            const core::AppInfo& info = core::app_info(static_cast<core::AppId>(hot.arg));
+            platform::shell_open_url(std::wstring(L"https://github.com/LightSuite/") + info.repo + L"/releases/latest");
+        }
+        break;
+    case Action::AskUninstall:
+        confirm_uninstall_ = true;
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case Action::CancelUninstall:
+        confirm_uninstall_ = false;
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case Action::ConfirmUninstall:
+        start_uninstall_job(hot.arg);
+        break;
+    case Action::CancelJob:
+        job_cancel_.store(true);
+        break;
+    case Action::ToggleStartup:
+        toggle_setting(true);
+        break;
+    case Action::ToggleStartupChecks:
+        toggle_setting(false);
+        break;
+    case Action::SetStartMode:
+        set_start_mode(static_cast<core::StartMode>(std::max(0, std::min(2, hot.arg))));
+        break;
+    case Action::OpenDataFolder:
+        platform::shell_open(platform::suite_data_dir());
+        break;
+    case Action::OpenGithub:
+        platform::shell_open_url(L"https://github.com/LightSuite");
+        break;
+    case Action::PanelOpenMain:
+        break;
+    case Action::Slider:
+        break;
+    case Action::ApoPresetPrev:
+        send_link_command(hot.arg, "preset_prev");
+        break;
+    case Action::ApoPresetNext:
+        send_link_command(hot.arg, "preset_next");
+        break;
+    case Action::ApoToggleEq:
+        send_link_command(hot.arg, "toggle_eq");
+        break;
+    case Action::ApoToggleAutoClip:
+        send_link_command(hot.arg, "toggle_auto_clip");
+        break;
+    case Action::ApoRecord:
+        send_link_command(hot.arg, "record_toggle");
+        break;
+    case Action::ApoRecordPause:
+        send_link_command(hot.arg, "record_pause_toggle");
+        break;
+    case Action::ApoDiscard:
+        if (link_bool(hot.arg, "dirty", false)) {
+            confirm_apo_discard_ = true;
+            rebuild_hot();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        break;
+    case Action::ApoDiscardYes:
+        confirm_apo_discard_ = false;
+        send_link_command(hot.arg, "discard_changes");
+        break;
+    case Action::ApoDiscardNo:
+        confirm_apo_discard_ = false;
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case Action::ApoRefresh:
+        send_link_command(hot.arg, "refresh");
+        break;
+    case Action::ApmRefresh:
+        send_link_command(hot.arg, "refresh");
+        break;
+    case Action::ApmRunAdmin:
+        send_link_command(hot.arg, "run_admin");
+        break;
+    case Action::ApmInstallSensor:
+        send_link_command(hot.arg, "install_sensor");
+        break;
+    case Action::ApmOverlay:
+        send_link_command(hot.arg, "toggle_overlay");
+        break;
+    case Action::ApmEndSession:
+        if (link_bool(hot.arg, "session", false)) {
+            confirm_apm_reset_ = true;
+            rebuild_hot();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        break;
+    case Action::ApmResetYes:
+        confirm_apm_reset_ = false;
+        send_link_command(hot.arg, "end_session");
+        break;
+    case Action::ApmResetNo:
+        confirm_apm_reset_ = false;
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case Action::MonReset:
+        confirm_mon_reset_ = true;
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case Action::MonResetYes:
+        confirm_mon_reset_ = false;
+        send_link_command_int(hot.arg, "brightness_set", 50);
+        send_link_command_int(hot.arg, "contrast_set", 50);
+        break;
+    case Action::MonResetNo:
+        confirm_mon_reset_ = false;
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case Action::MonRefresh:
+        send_link_command(hot.arg, "refresh");
+        break;
+    case Action::MusPrev:
+        send_link_command(hot.arg, "prev");
+        break;
+    case Action::MusPlayPause:
+        send_link_command(hot.arg, "play_pause");
+        break;
+    case Action::MusNext:
+        send_link_command(hot.arg, "next");
+        break;
+    case Action::MusToggleLogVolume:
+        send_link_command(hot.arg, "toggle_log_volume");
+        break;
+    case Action::MusToggleReplayGain:
+        send_link_command(hot.arg, "toggle_replaygain");
+        break;
+    case Action::CleanerAnalyze:
+        send_link_command(hot.arg, "analyze");
+        break;
+    case Action::CleanerBoost:
+        if (!link_bool(hot.arg, "busy", false)) {
+            confirm_cleaner_boost_ = true;
+            rebuild_hot();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        break;
+    case Action::CleanerBoostYes:
+        confirm_cleaner_boost_ = false;
+        send_link_command(hot.arg, "boost");
+        break;
+    case Action::CleanerBoostNo:
+        confirm_cleaner_boost_ = false;
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    default:
+        break;
+    }
+}
+
+// ------------------------------------------------------------------ layout ---
+
+int MainWindow::text_w(const UiFont& font, const std::wstring& value) const
+{
+    const SIZE sz = text_measure(font, value);
+    return MulDiv(sz.cx, 96, dpi_);
+}
+
+void MainWindow::txt(Canvas& c, const UiFont& font, const std::wstring& value, int l, int t, int r, int b,
+                     UINT flags, COLORREF color) const
+{
+    RECT rc{ S(l), S(t), S(r), S(b) };
+    c.text(font, value, rc, flags, color);
+}
+
+void MainWindow::pill(Canvas& c, int l, int t, int r, int b, int radius, COLORREF fill, COLORREF edge) const
+{
+    if (edge == kNoEdge)
+        c.round_fill(S(l), S(t), S(r), S(b), S(radius), fill);
+    else
+        c.boxed(S(l), S(t), S(r), S(b), S(radius), fill, edge);
+}
+
+void MainWindow::draw_status_dot(Canvas& c, int l, int cy, COLORREF color) const
+{
+    c.fill_circle(S(l + 4), S(cy), std::max(1, S(3)), color);
+}
+
+void MainWindow::draw_glyph_tile(Canvas& c, int l, int t, const wchar_t* glyph) const
+{
+    pill(c, l, t, l + 34, t + 34, 9, style_chip_bg(theme_), kNoEdge);
+    txt(c, fonts_.icons, glyph, l, t, l + 34, t + 34, DT_CENTER, theme_.accent);
+}
+
+int MainWindow::draw_button(Canvas& c, int l, int t, int w, int h, const std::wstring& label, ButtonStyle style,
+                            Key key, bool disabled, const UiFont* label_font) const
+{
+    const bool hover = !disabled && hover_ == key && key.valid();
+    const bool pressed = !disabled && pressed_ == key && key.valid();
+    COLORREF fill = theme_.control;
+    COLORREF edge = theme_.border;
+    COLORREF text = theme_.text;
+
+    switch (style) {
+    case ButtonStyle::Primary:
+        if (disabled) {
+            fill = blend_color(theme_.accent, theme_.card, 0.68);
+            edge = fill;
+            text = blend_color(theme_.on_accent, fill, 0.45);
+        } else {
+            fill = pressed ? style_accent_pressed(theme_) : (hover ? style_accent_hover(theme_) : theme_.accent);
+            edge = fill;
+            text = theme_.on_accent;
+        }
+        break;
+    case ButtonStyle::Secondary:
+        if (disabled) {
+            fill = blend_color(theme_.control, theme_.bg, 0.35);
+            edge = blend_color(theme_.border, theme_.bg, 0.4);
+            text = blend_color(theme_.text2, theme_.bg, 0.4);
+        } else {
+            fill = pressed ? blend_color(theme_.control, theme_.text, theme_.dark ? 0.14 : 0.09)
+                           : (hover ? blend_color(theme_.control, theme_.text, theme_.dark ? 0.08 : 0.05)
+                                    : theme_.control);
+            edge = theme_.border;
+            text = theme_.text;
+        }
+        break;
+    case ButtonStyle::Danger:
+        if (disabled) {
+            fill = blend_color(theme_.control, theme_.bg, 0.35);
+            edge = blend_color(theme_.border, theme_.bg, 0.4);
+            text = blend_color(theme_.bad, theme_.bg, 0.5);
+        } else {
+            fill = pressed ? blend_color(theme_.control, theme_.bad, 0.18)
+                           : (hover ? blend_color(theme_.control, theme_.bad, 0.11) : theme_.control);
+            edge = hover ? blend_color(theme_.border, theme_.bad, 0.45) : theme_.border;
+            text = theme_.bad;
+        }
+        break;
+    case ButtonStyle::DangerSolid:
+        fill = pressed ? blend_color(theme_.bad, theme_.text, 0.2)
+                       : (hover ? blend_color(theme_.bad, theme_.text, 0.1) : theme_.bad);
+        edge = fill;
+        text = on_color(theme_.bad);
+        break;
+    }
+    pill(c, l, t, l + w, t + h, 8, fill, edge);
+    txt(c, label_font ? *label_font : fonts_.button, label, l + 6, t, l + w - 6, t + h,
+        DT_CENTER | DT_END_ELLIPSIS, text);
+    return w;
+}
+
+void MainWindow::add_hot(int l, int t, int r, int b, Action action, int arg)
+{
+    Hot h;
+    h.r = RECT{ l, t, r, b };
+    h.action = action;
+    h.arg = arg;
+    hots_.push_back(h);
+}
+
+MainWindow::Key MainWindow::find_hot(int x, int y) const
+{
+    const int lx = MulDiv(x, 96, dpi_);
+    const int ly = MulDiv(y, 96, dpi_);
+    for (auto it = hots_.rbegin(); it != hots_.rend(); ++it) {
+        if (lx >= it->r.left && lx < it->r.right && ly >= it->r.top && ly < it->r.bottom)
+            return Key{ it->action, it->arg };
+    }
+    return Key{};
+}
+
+void MainWindow::rebuild_hot()
+{
+    hots_.clear();
+    for (int i = 0; i < kSliderCount; ++i) {
+        slider_active_[i] = false;
+        slider_max_[i] = 0;
+        slider_rect_[i] = RECT{};
+    }
+    add_hot(6, 64, 78, 118, Action::NavHome, 0);
+    for (int i = 0; i < kAppCount; ++i) {
+        const int y = 136 + i * 58;
+        add_hot(6, y, 78, y + 54, Action::NavApp, i);
+    }
+    add_hot(6, 572, 78, 626, Action::NavSettings, 0);
+
+    if (page_ == Page::Home) {
+        int pl = 0, pt = 0, pw = 0, ph = 0, sl = 0, st = 0, sw = 0, sh = 0;
+        bool p_en = false, has_s = false, s_en = false;
+        std::wstring label;
+        hero_rects(pl, pt, pw, ph, p_en, has_s, sl, st, sw, sh, s_en, label);
+        if (p_en)
+            add_hot(pl, pt, pl + pw, pt + ph, Action::HeroPrimary, 0);
+        if (has_s && s_en)
+            add_hot(sl, st, sl + sw, st + sh, Action::CheckUpdates, 0);
+
+        const int grid_top = 200;
+        const int card_w = (kContentW - 12) / 2;
+        for (int i = 0; i < kAppCount; ++i) {
+            const int col = i % 2;
+            const int row = i / 2;
+            const int x = kContentX + col * (card_w + 12);
+            const int y = grid_top + row * 114;
+            add_hot(x, y, x + card_w, y + 102, Action::CardOpen, i);
+            if (card_action_enabled(i)) {
+                const int bl = x + card_w - 16 - 82;
+                add_hot(bl, y + 14, bl + 82, y + 44, Action::CardAction, i);
+            }
+        }
+    } else if (page_ == Page::App) {
+        const int app = page_app_;
+        const AppState& st = apps_[app];
+        const AppLayout lay = compute_app_layout(app);
+        const CtrlLayout cl = compute_controls(app);
+        if (cl.visible) {
+            for (const auto& b : cl.btns) {
+                if (b.enabled)
+                    add_hot(static_cast<int>(b.r.left), static_cast<int>(b.r.top), static_cast<int>(b.r.right),
+                            static_cast<int>(b.r.bottom), b.action, app);
+            }
+            for (const auto& s : cl.sliders) {
+                if (!s.enabled || s.id < 0 || s.id >= kSliderCount)
+                    continue;
+                slider_rect_[s.id] = s.r;
+                slider_max_[s.id] = s.max_value;
+                slider_active_[s.id] = true;
+                add_hot(static_cast<int>(s.r.left) - 4, static_cast<int>(s.r.top) + 2, static_cast<int>(s.r.right) + 4,
+                        static_cast<int>(s.r.bottom) - 2, Action::Slider, s.id);
+            }
+        }
+        int y = lay.rows_top;
+        // Header action button (big Open/Close/Install at the top right)
+        {
+            const bool installed = st.installed.installed;
+            const bool enabled = installed || (release_ready(st) && !busy());
+            if (enabled) {
+                const std::wstring label = installed ? (st.window_visible ? L"Close" : L"Open") : L"Install";
+                const int bw = std::max(104, text_w(fonts_.button, label) + 44);
+                const int bl = kContentX + kContentW - bw;
+                const Action action = installed ? (st.window_visible ? Action::CloseApp : Action::OpenApp)
+                                                : Action::InstallApp;
+                add_hot(bl, 20, bl + bw, 58, action, app);
+            }
+        }
+        y += 72;
+        // Updates row
+        {
+            const RowBtn rb = row_update_button(app);
+            if (rb.visible && rb.enabled) {
+                const int bw = std::max(76, text_w(fonts_.button, rb.label) + 34);
+                const int bl = kContentX + kContentW - 16 - bw;
+                add_hot(bl, y + 17, bl + bw, y + 47, rb.action, app);
+            }
+        }
+        y += 72;
+        if (st.installed.installed && !st.installed.install_dir.empty()) {
+            const std::wstring label = L"Open folder";
+            const int bw = std::max(76, text_w(fonts_.button, label) + 34);
+            const int bl = kContentX + kContentW - 16 - bw;
+            add_hot(bl, y + 17, bl + bw, y + 47, Action::OpenFolder, app);
+            y += 72;
+        }
+        if (st.installed.installed) {
+            const int rowR = kContentX + kContentW - 16;
+            if (confirm_uninstall_) {
+                if (!busy()) {
+                    const std::wstring confirm = L"Uninstall";
+                    const std::wstring cancel = L"Cancel";
+                    const int cw = std::max(70, text_w(fonts_.button, confirm) + 34);
+                    const int cw2 = std::max(66, text_w(fonts_.button, cancel) + 30);
+                    const int cl = rowR - cw;
+                    add_hot(cl, y + 17, cl + cw, y + 47, Action::ConfirmUninstall, app);
+                    const int c2l = cl - 8 - cw2;
+                    add_hot(c2l, y + 17, c2l + cw2, y + 47, Action::CancelUninstall, app);
+                }
+            } else if (!busy()) {
+                const std::wstring label = L"Uninstall";
+                const int bw = std::max(84, text_w(fonts_.button, label) + 34);
+                const int bl = rowR - bw;
+                add_hot(bl, y + 17, bl + bw, y + 47, Action::AskUninstall, app);
+            }
+            y += 72;
+        }
+    } else if (page_ == Page::Settings) {
+        static const Action kToggleActions[2] = { Action::ToggleStartup, Action::ToggleStartupChecks };
+        for (int i = 0; i < 2; ++i) {
+            const int y = 100 + i * 72;
+            add_hot(kContentX, y, kContentX + kContentW, y + 64, kToggleActions[i], 0);
+        }
+        {
+            // Start mode segmented control: Silent | Minimized | Off
+            const int y = 100 + 2 * 72;
+            const int seg_w = 78, seg_gap = 4;
+            const int group_l = kContentX + kContentW - 16 - (3 * seg_w + 2 * seg_gap);
+            for (int i = 0; i < 3; ++i) {
+                const int l = group_l + i * (seg_w + seg_gap);
+                add_hot(l, y + 18, l + seg_w, y + 46, Action::SetStartMode, i);
+            }
+        }
+        {
+            const std::wstring label = L"Open folder";
+            const int bw = std::max(76, text_w(fonts_.button, label) + 34);
+            const int bl = kContentX + kContentW - 16 - bw;
+            add_hot(bl, 100 + 3 * 72 + 17, bl + bw, 100 + 3 * 72 + 47, Action::OpenDataFolder, 0);
+        }
+        {
+            const std::wstring label = L"Open";
+            const int bw = std::max(72, text_w(fonts_.button, label) + 34);
+            const int bl = kContentX + kContentW - 16 - bw;
+            add_hot(bl, 100 + 4 * 72 + 17, bl + bw, 100 + 4 * 72 + 47, Action::OpenGithub, 0);
+        }
+    }
+
+    if (job_active_ && job_type_ == JobType::Install && job_percent_ >= 0 && !job_cancel_.load()) {
+        const int bw = 70;
+        const int bl = kContentX + kContentW - 16 - bw;
+        add_hot(bl, 574 + 8, bl + bw, 574 + 36, Action::CancelJob, 0);
+    }
+}
+
+void MainWindow::hero_rects(int& pl, int& pt, int& pw, int& ph, bool& p_enabled, bool& has_secondary,
+                            int& sl, int& st, int& sw, int& sh, bool& s_enabled, std::wstring& label) const
+{
+    const int hero_top = 72;
+    ph = 34;
+    pt = hero_top + 41;
+    st = pt;
+    sh = 34;
+    const int right = kContentX + kContentW - 20;
+    bool is_check = false;
+    p_enabled = true;
+    label = hero_primary_label(p_enabled, is_check);
+    pw = std::max(104, text_w(fonts_.button, label) + 42);
+    pl = right - pw;
+    has_secondary = !is_check;
+    if (has_secondary) {
+        const std::wstring check = L"Check";
+        sw = std::max(74, text_w(fonts_.button, check) + 32);
+        sl = pl - 8 - sw;
+        s_enabled = !checking_ && !busy();
+    } else {
+        sl = st = sw = sh = 0;
+        s_enabled = false;
+    }
+}
+
+std::wstring MainWindow::hero_primary_label(bool& enabled, bool& is_check) const
+{
+    enabled = true;
+    is_check = false;
+    if (busy()) {
+        enabled = false;
+        return L"Working\u2026";
+    }
+    const int updates = update_count();
+    const int missing = missing_count();
+    if (updates > 0)
+        return L"Update all";
+    if (missing > 0) {
+        if (missing_ready() && !checking_)
+            return L"Install missing";
+        if (checking_) {
+            enabled = false;
+            return L"Checking\u2026";
+        }
+        is_check = true;
+        return L"Retry check";
+    }
+    is_check = true;
+    if (checking_) {
+        enabled = false;
+        return L"Checking\u2026";
+    }
+    return L"Check now";
+}
+
+bool MainWindow::card_action_enabled(int app) const
+{
+    const AppState& st = apps_[app];
+    if (busy())
+        return false;
+    if (st.update_available)
+        return true;
+    if (st.installed.installed)
+        return true;
+    return release_ready(st);
+}
+
+MainWindow::RowBtn MainWindow::row_update_button(int app) const
+{
+    const AppState& st = apps_[app];
+    RowBtn b;
+    if (st.installed.installed) {
+        if (st.update_available) {
+            b.visible = true;
+            b.enabled = !busy();
+            b.primary = true;
+            b.label = L"Update";
+            b.action = Action::UpdateApp;
+        } else if (!st.release_ok && !checking_) {
+            b.visible = true;
+            b.enabled = !busy();
+            b.primary = false;
+            b.label = L"Retry";
+            b.action = Action::CheckUpdates;
+        }
+    } else {
+        if (st.release_ok) {
+            b.visible = true;
+            b.enabled = true;
+            b.primary = false;
+            b.label = L"Release";
+            b.action = Action::OpenRelease;
+        } else if (!checking_) {
+            b.visible = true;
+            b.enabled = true;
+            b.primary = false;
+            b.label = L"Retry";
+            b.action = Action::CheckUpdates;
+        }
+    }
+    return b;
+}
+
+void MainWindow::paint_slider(Canvas& c, const CtrlSlider& s)
+{
+    const int cy = (s.r.top + s.r.bottom) / 2;
+    const int l = s.r.left;
+    const int r = s.r.right;
+    const COLORREF track = s.enabled ? blend_color(theme_.control, theme_.text2, 0.45)
+                                     : blend_color(theme_.bg, theme_.text2, 0.18);
+    const COLORREF fill = s.enabled ? theme_.accent : blend_color(theme_.control, theme_.text2, 0.3);
+    c.round_fill(S(l), S(cy - 2), S(r), S(cy + 2), S(2), track);
+    const int maxv = s.max_value > 0 ? s.max_value : 1;
+    const int value = std::max(0, std::min(maxv, slider_display_value(s)));
+    const int tx = l + static_cast<int>(std::llround(static_cast<double>(r - l) * value / maxv));
+    if (tx > l)
+        c.round_fill(S(l), S(cy - 2), S(tx), S(cy + 2), S(2), fill);
+    if (!s.enabled)
+        return;
+    const bool active = drag_slider_ == s.id || hover_ == Key{ Action::Slider, s.id };
+    const int radius = active ? 8 : 7;
+    c.fill_circle(S(tx), S(cy), S(radius), fill);
+    c.fill_circle(S(tx), S(cy), S(3), RGB(255, 255, 255));
+    if (active)
+        c.ring(S(tx - radius - 3), S(cy - radius - 3), S(tx + radius + 3), S(cy + radius + 3), radius + 3, std::max(1, S(1)),
+               blend_color(theme_.accent, theme_.card, 0.55), theme_.card);
+}
+
+void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
+{
+    const int cx = kContentX;
+    const int cw = 324;
+    const int x0 = cx + 12;
+    const int right = cx + cw - 12;
+    const int top = cl.top;
+    pill(c, cx, top, cx + cw, top + cl.h, 14, theme_.card, theme_.border);
+    const COLORREF inner = blend_color(theme_.card, theme_.bg, 0.45);
+
+    auto lstr = [&](const char* key) {
+        const char* v = lightlink_get_value(&apps_[app].link.state, key);
+        return v ? utf8_to_wide(v) : std::wstring();
+    };
+
+    switch (static_cast<core::AppId>(app)) {
+    case core::AppId::Apm: {
+        const bool paused = link_bool(app, "paused", false);
+        // Stats card, like the panel's inner card.
+        pill(c, x0, top + 12, right, top + 176, 10, inner, theme_.border);
+        txt(c, fonts_.card_title, std::to_wstring(std::max(0, link_int(app, "apm", 0))),
+            x0 + 12, top + 28, x0 + 110, top + 56, DT_LEFT, paused ? theme_.warn : theme_.text);
+        txt(c, fonts_.small, L"APM", x0 + 12, top + 58, x0 + 110, top + 72, DT_LEFT, theme_.text2);
+        if (link_has(app, "session_seconds")) {
+            const std::wstring session_line =
+                L"Session " + format_clock(std::max(0, link_int(app, "session_seconds", 0)));
+            txt(c, fonts_.card_title, session_line, right - 170, top + 26, right - 12, top + 48, DT_RIGHT,
+                theme_.text);
+        }
+        const std::wstring counts = std::to_wstring(std::max(0, link_int(app, "keys", 0))) + L" keys \u00B7 " +
+                                    std::to_wstring(std::max(0, link_int(app, "clicks", 0))) + L" clicks";
+        txt(c, fonts_.small, counts, right - 170, top + 50, right - 12, top + 64, DT_RIGHT, theme_.text2);
+        c.fill_rect(S(x0 + 12), S(top + 82), S(right - 12), S(top + 83), theme_.border);
+        const int cpu_deci = link_int(app, "cpu_temp_deci", -1);
+        const int gpu_deci = link_int(app, "gpu_temp_deci", -1);
+        txt(c, fonts_.small, L"CPU temp", x0 + 12, top + 90, x0 + 140, top + 104, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title, format_temp_deci(cpu_deci), x0 + 12, top + 106, x0 + 140, top + 132, DT_LEFT,
+            cpu_deci >= 0 ? theme_.text : theme_.text2);
+        txt(c, fonts_.small, L"GPU temp", x0 + 160, top + 90, right - 12, top + 104, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title, format_temp_deci(gpu_deci), x0 + 160, top + 106, right - 12, top + 132, DT_LEFT,
+            gpu_deci >= 0 ? theme_.text : theme_.text2);
+        c.fill_rect(S(x0 + 12), S(top + 142), S(right - 12), S(top + 143), theme_.border);
+        static const wchar_t* const kSensorState[] = { L"Not supported", L"PawnIO ready", L"Fallback active",
+                                                       L"Not installed" };
+        const int sensor = link_int(app, "sensor_state", -1);
+        const wchar_t* sensor_text = L"--";
+        COLORREF sensor_color = theme_.text2;
+        if (sensor >= 0 && sensor <= 3) {
+            sensor_text = kSensorState[sensor];
+            sensor_color = (sensor == 1) ? theme_.accent : ((sensor == 3) ? theme_.warn : theme_.text);
+        }
+        txt(c, fonts_.small, L"CPU sensor", x0 + 12, top + 150, x0 + 100, top + 164, DT_LEFT, theme_.text2);
+        txt(c, fonts_.body, sensor_text, x0 + 100, top + 148, right - 84, top + 168, DT_LEFT | DT_END_ELLIPSIS,
+            sensor_color);
+        // Show overlay switch row container.
+        pill(c, x0, top + 184, right, top + 222, 10, inner, theme_.border);
+        txt(c, fonts_.body, L"Show overlay", x0 + 12, top + 192, right - 62, top + 214, DT_LEFT, theme_.text);
+        if (link_bool(app, "elevated", false)) {
+            txt(c, fonts_.icons, kGlyphCheck, x0 + 10, top + 314, x0 + 38, top + 348, DT_LEFT, theme_.accent);
+            txt(c, fonts_.body, L"Running as administrator", x0 + 40, top + 314, right, top + 348, DT_LEFT,
+                theme_.text2);
+        }
+        break;
+    }
+    case core::AppId::Apo: {
+        txt(c, fonts_.small, L"Preset", x0, top + 62, x0 + 52, top + 82, DT_LEFT, theme_.text2);
+        std::wstring preset = lstr("preset");
+        if (preset.empty())
+            preset = L"Custom";
+        if (link_bool(app, "dirty", false))
+            preset += L" *";
+        txt(c, fonts_.card_title, preset, x0 + 52, top + 60, right - 76, top + 84, DT_CENTER | DT_END_ELLIPSIS,
+            theme_.text);
+        txt(c, fonts_.small, L"TONE", x0, top + 94, right, top + 108, DT_LEFT, theme_.text2);
+        for (const auto& s : cl.sliders) {
+            txt(c, fonts_.body, s.label, x0, s.r.top - 20, x0 + 140, s.r.top, DT_LEFT | DT_END_ELLIPSIS,
+                s.enabled ? theme_.text : theme_.text2);
+            std::wstring vt = s.value_text;
+            if (s.enabled && drag_slider_ == s.id) {
+                if (s.id == 4)
+                    vt = format_db_x100(drag_value_ - 3000);
+                else if (s.id == 5)
+                    vt = format_db_x100(drag_value_ - 2000);
+                else if (s.id == 6)
+                    vt = std::to_wstring(drag_value_ + 20) + L" Hz";
+            }
+            txt(c, fonts_.card_title, vt, right - 90, s.r.top - 20, right, s.r.top, DT_RIGHT,
+                s.enabled ? theme_.text : theme_.text2);
+        }
+        pill(c, x0, top + 252, right, top + 290, 10, inner, theme_.border);
+        txt(c, fonts_.body, L"Auto clip", x0 + 12, top + 259, right - 62, top + 283, DT_LEFT, theme_.text);
+        break;
+    }
+    case core::AppId::Monitor: {
+        pill(c, x0, top + 12, right, top + 88, 10, inner, theme_.border);
+        draw_glyph_tile(c, x0 + 12, top + 30, kGlyphDisplay);
+        const std::wstring mon = lstr("monitor");
+        txt(c, fonts_.card_title, mon.empty() ? L"Monitor" : mon, x0 + 56, top + 30, right - 12, top + 52,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        const bool ready = link_int(app, "brightness", -1) >= 0 || link_int(app, "contrast", -1) >= 0;
+        txt(c, fonts_.small, ready ? L"Ready" : L"Unavailable", x0 + 56, top + 54, right - 12, top + 70, DT_LEFT,
+            ready ? theme_.text2 : theme_.warn);
+        for (const auto& s : cl.sliders) {
+            txt(c, fonts_.body, s.label, x0, s.r.top - 20, x0 + 140, s.r.top, DT_LEFT | DT_END_ELLIPSIS,
+                s.enabled ? theme_.text : theme_.text2);
+            std::wstring vt = s.value_text;
+            if (s.enabled && drag_slider_ == s.id)
+                vt = std::to_wstring(drag_value_) + L"%";
+            txt(c, fonts_.card_title, vt, right - 64, s.r.top - 20, right, s.r.top, DT_RIGHT,
+                s.enabled ? theme_.text : theme_.text2);
+        }
+        break;
+    }
+    case core::AppId::Music: {
+        std::wstring track = lstr("track");
+        const std::wstring artist = lstr("artist");
+        const bool has_track = !track.empty();
+        if (!has_track)
+            track = L"Nothing playing";
+        const int half_w = (right - x0 - 8) / 2;
+        txt(c, fonts_.body, L"Log volume", x0, top + 14, x0 + half_w - 48, top + 34, DT_LEFT | DT_END_ELLIPSIS,
+            link_has(app, "log_volume") ? theme_.text : theme_.text2);
+        txt(c, fonts_.body, L"ReplayGain", x0 + half_w + 8, top + 14, right - 48, top + 34,
+            DT_LEFT | DT_END_ELLIPSIS, link_has(app, "replaygain_enabled") ? theme_.text : theme_.text2);
+        pill(c, x0, top + 44, right, top + 108, 10, inner, theme_.border);
+        draw_glyph_tile(c, x0 + 12, top + 59, kGlyphMusicNote);
+        const int tx = x0 + 58;
+        txt(c, fonts_.card_title, track, tx, top + 58, right - 120, top + 76, DT_LEFT | DT_END_ELLIPSIS,
+            has_track ? theme_.text : theme_.text2);
+        if (!artist.empty())
+            txt(c, fonts_.small, artist, tx, top + 78, right - 120, top + 92, DT_LEFT | DT_END_ELLIPSIS,
+                theme_.text2);
+        const int dur = std::max(0, link_int(app, "duration", 0));
+        const int pos = std::max(0, std::min(dur > 0 ? dur : 0, link_int(app, "position", 0)));
+        if (dur > 0) {
+            const std::wstring time_text = format_clock(pos) + L" / " + format_clock(dur);
+            txt(c, fonts_.small, time_text, right - 112, top + 60, right - 12, top + 76, DT_RIGHT,
+                theme_.text2);
+        }
+        txt(c, fonts_.icons, kGlyphVolume, x0, top + 174, x0 + 24, top + 194, DT_LEFT, theme_.text2);
+        int vol = std::max(0, std::min(100, link_int(app, "volume", 0)));
+        if (drag_slider_ == 2)
+            vol = drag_value_;
+        txt(c, fonts_.card_title, std::to_wstring(vol) + L"%", right - 48, top + 172, right, top + 196, DT_RIGHT,
+            theme_.text);
+        break;
+    }
+    case core::AppId::Cleaner: {
+        const bool busy_now = link_bool(app, "busy", false);
+        pill(c, x0, top + 12, right, top + 146, 10, inner, theme_.border);
+        txt(c, fonts_.icons, kGlyphStartup, x0 + 12, top + 24, x0 + 36, top + 44, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title, L"PC boost", x0 + 38, top + 26, right - 12, top + 46, DT_LEFT, theme_.text);
+        txt(c, fonts_.small, busy_now ? L"Working\u2026" : L"Free up resources to help your PC run faster.",
+            x0 + 12, top + 50, right - 12, top + 66, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        txt(c, fonts_.small, L"Memory usage", x0 + 12, top + 84, x0 + 140, top + 98, DT_LEFT, theme_.text2);
+        std::wstring mem = L"--";
+        if (link_has(app, "boost_mem_pct"))
+            mem = std::to_wstring(std::max(0, link_int(app, "boost_mem_pct", 0))) + L"%";
+        txt(c, fonts_.card_title, mem, x0 + 12, top + 102, x0 + 140, top + 126, DT_LEFT | DT_END_ELLIPSIS,
+            link_has(app, "boost_mem_pct") ? theme_.text : theme_.text2);
+        txt(c, fonts_.small, L"Temporary files", x0 + 160, top + 84, right - 12, top + 98, DT_LEFT,
+            theme_.text2);
+        std::wstring tmp = L"--";
+        if (link_has(app, "boost_temp_bytes"))
+            tmp = core::format_bytes(std::max(0LL, link_int64(app, "boost_temp_bytes", 0)));
+        txt(c, fonts_.card_title, tmp, x0 + 160, top + 102, right - 12, top + 126, DT_LEFT | DT_END_ELLIPSIS,
+            link_has(app, "boost_temp_bytes") ? theme_.text : theme_.text2);
+        break;
+    }
+    default:
+        break;
+    }
+
+    for (const auto& s : cl.sliders)
+        paint_slider(c, s);
+    for (const auto& b : cl.btns) {
+        if (b.is_switch) {
+            const COLORREF track = !b.enabled ? blend_color(theme_.bg, theme_.text2, 0.25)
+                                              : (b.switch_on ? theme_.accent
+                                                             : blend_color(theme_.control, theme_.text2, 0.55));
+            pill(c, b.r.left, b.r.top, b.r.right, b.r.bottom, 12, track,
+                 b.switch_on && b.enabled ? kNoEdge : theme_.border);
+            const int cy = (b.r.top + b.r.bottom) / 2;
+            c.fill_circle(S(b.switch_on ? b.r.right - 12 : b.r.left + 12), S(cy), S(8),
+                          RGB(255, 255, 255));
+            continue;
+        }
+        if (b.is_row) {
+            // Flat panel row: glyph + left label, hover/pressed fill only;
+            // the Open row (last in every panel) keeps a subtle fill.
+            const Key key{ b.action, app };
+            const bool hover = b.enabled && hover_ == key;
+            const bool pressed = b.enabled && pressed_ == key;
+            const bool is_open = b.glyph == kGlyphOpen;
+            if (pressed)
+                pill(c, b.r.left, b.r.top, b.r.right, b.r.bottom, 8,
+                     blend_color(theme_.control, theme_.text, theme_.dark ? 0.14 : 0.09), kNoEdge);
+            else if (hover)
+                pill(c, b.r.left, b.r.top, b.r.right, b.r.bottom, 8,
+                     blend_color(theme_.control, theme_.text, theme_.dark ? 0.08 : 0.05), kNoEdge);
+            else if (is_open)
+                pill(c, b.r.left, b.r.top, b.r.right, b.r.bottom, 8,
+                     blend_color(theme_.control, theme_.bg, 0.35), kNoEdge);
+            const COLORREF fg = b.enabled ? theme_.text : blend_color(theme_.text2, theme_.bg, 0.4);
+            if (b.glyph)
+                txt(c, fonts_.icons, b.glyph, b.r.left + 10, b.r.top, b.r.left + 38, b.r.bottom, DT_LEFT, fg);
+            txt(c, fonts_.body, b.label, b.r.left + (b.glyph ? 40 : 12), b.r.top, b.r.right - 8, b.r.bottom,
+                DT_LEFT | DT_END_ELLIPSIS, fg);
+            continue;
+        }
+        const int w = static_cast<int>(b.r.right - b.r.left);
+        const int h = static_cast<int>(b.r.bottom - b.r.top);
+        draw_button(c, static_cast<int>(b.r.left), static_cast<int>(b.r.top), w, h,
+                    b.glyph ? std::wstring(b.glyph) : b.label, b.style, Key{ b.action, app }, !b.enabled,
+                    b.glyph ? &fonts_.icons : nullptr);
+    }
+}
+
+// ----------------------------------------------------------------- painting --
+
+void MainWindow::paint(HDC dc, int w, int h)
+{
+    rebuild_hot();
+    Canvas c;
+    if (!c.begin(dc, w, h, theme_.bg, dpi_))
+        return;
+
+    // Sidebar background
+    c.fill_rect(0, 0, S(kSidebarW), h, blend_color(theme_.bg, theme_.card, 0.55));
+    c.fill_rect(S(kSidebarW - 1), 0, S(kSidebarW), h, theme_.border);
+    paint_sidebar(c);
+
+    switch (page_) {
+    case Page::Home:
+        paint_home(c);
+        break;
+    case Page::App:
+        paint_app_page(c);
+        break;
+    case Page::Settings:
+        paint_settings(c);
+        break;
+    }
+    paint_strip(c);
+    c.end(0, 0);
+}
+
+void MainWindow::paint_sidebar(Canvas& c)
+{
+    icons_.draw(c, AppIcons::kSuite, S(29), S(20), S(26), true);
+
+    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner" };
+
+    paint_sidebar_item(c, 6, 64, 78, 118, -1, L"Home", 0, page_ == Page::Home,
+                       hover_ == Key{ Action::NavHome, 0 });
+    c.fill_rect(S(26), S(126), S(58), S(127), theme_.border);
+    for (int i = 0; i < kAppCount; ++i) {
+        const int y = 136 + i * 58;
+        paint_sidebar_item(c, 6, y, 78, y + 54, i, kShort[i], -1,
+                           page_ == Page::App && page_app_ == i, hover_ == Key{ Action::NavApp, i });
+    }
+    paint_sidebar_item(c, 6, 572, 78, 626, -1, L"Settings", 1, page_ == Page::Settings,
+                       hover_ == Key{ Action::NavSettings, 0 });
+}
+
+void MainWindow::paint_sidebar_item(Canvas& c, int l, int t, int r, int b, int app, const wchar_t* label,
+                                    int icon_kind, bool active, bool hover)
+{
+    if (active)
+        pill(c, l, t, r, b, 10, style_selected_side(theme_), kNoEdge);
+    else if (hover)
+        pill(c, l, t, r, b, 10, style_hover_fill(theme_), kNoEdge);
+
+    const COLORREF fg = active ? theme_.accent : (hover ? theme_.text : theme_.text2);
+    if (app >= 0) {
+        const int cx = (l + r) / 2;
+        icons_.draw(c, AppIcons::app_resource(app), S(cx - 13), S(t + 8), S(26), apps_[app].installed.installed);
+    } else if (icon_kind == 0) {
+        txt(c, fonts_.icons_large, kGlyphHome, l, t + 9, r, t + 33, DT_CENTER, fg);
+    } else {
+        txt(c, fonts_.icons_large, kGlyphSettings, l, t + 9, r, t + 33, DT_CENTER, fg);
+    }
+    txt(c, fonts_.label, label, l, t + 35, r, t + 49, DT_CENTER, fg);
+}
+
+void MainWindow::draw_glyph_button(Canvas& c, int l, int t, int size, const wchar_t* glyph, Key key)
+{
+    const bool hover = hover_ == key && key.valid();
+    if (hover)
+        pill(c, l, t, l + size, t + size, 8, style_hover_fill(theme_), kNoEdge);
+    txt(c, fonts_.icons, glyph, l, t, l + size, t + size, DT_CENTER, hover ? theme_.accent : theme_.text2);
+}
+
+void MainWindow::paint_home(Canvas& c)
+{
+    const int cx = kContentX;
+    const int cw = kContentW;
+    const int hero_top = 72;
+
+    txt(c, fonts_.page_title, L"Home", cx, 16, cx + 400, 44, DT_LEFT, theme_.text);
+    txt(c, fonts_.small, L"Install and manage your Light apps.", cx, 42, cx + 520, 60, DT_LEFT, theme_.text2);
+
+    // Hero card
+    pill(c, cx, hero_top, cx + cw, hero_top + 116, 14, theme_.card, theme_.border);
+    txt(c, fonts_.hero_title, L"Your suite", cx + 20, hero_top + 10, cx + 320, hero_top + 34, DT_LEFT, theme_.text);
+    txt(c, fonts_.small, L"Installed", cx + 20, hero_top + 42, cx + 140, hero_top + 56, DT_LEFT, theme_.text2);
+    txt(c, fonts_.metric, std::to_wstring(installed_count()) + L" / 5", cx + 20, hero_top + 55, cx + 160,
+        hero_top + 92, DT_LEFT, theme_.text);
+    const int updates = update_count();
+    txt(c, fonts_.small, L"Updates", cx + 158, hero_top + 42, cx + 280, hero_top + 56, DT_LEFT, theme_.text2);
+    txt(c, fonts_.metric, std::to_wstring(updates), cx + 158, hero_top + 55, cx + 280, hero_top + 92, DT_LEFT,
+        updates > 0 ? theme_.warn : theme_.text);
+
+    int pl = 0, pt = 0, pw = 0, ph = 0, sl = 0, st = 0, sw = 0, sh = 0;
+    bool p_en = false, has_s = false, s_en = false;
+    std::wstring label;
+    hero_rects(pl, pt, pw, ph, p_en, has_s, sl, st, sw, sh, s_en, label);
+    draw_button(c, pl, pt, pw, ph, label, ButtonStyle::Primary, Key{ Action::HeroPrimary, 0 }, !p_en);
+    if (has_s)
+        draw_button(c, sl, st, sw, sh, L"Check", ButtonStyle::Secondary, Key{ Action::CheckUpdates, 0 }, !s_en);
+
+    // App cards
+    const int grid_top = 200;
+    const int card_w = (cw - 12) / 2;
+    const int card_h = 102;
+    for (int i = 0; i < kAppCount; ++i) {
+        const core::AppInfo& info = core::app_at(i);
+        const AppState& st = apps_[i];
+        const int col = i % 2;
+        const int row = i / 2;
+        const int x = cx + col * (card_w + 12);
+        const int y = grid_top + row * 114;
+        const bool installed = st.installed.installed;
+        const bool card_hover = hover_ == Key{ Action::CardOpen, i };
+
+        pill(c, x, y, x + card_w, y + card_h, 13, card_hover ? style_hover_card(theme_) : theme_.card,
+             card_hover ? blend_color(theme_.border, theme_.accent, 0.35) : theme_.border);
+        icons_.draw(c, AppIcons::app_resource(i), S(x + 16), S(y + 28), S(38), installed);
+
+        const int tx = x + 66;
+        const int btn_l = x + card_w - 16 - 82;
+        const int btn_t = y + 14;
+        const int text_r = btn_l - 10;
+
+        txt(c, fonts_.card_title, info.name, tx, y + 15, text_r, y + 33, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+
+        std::wstring status;
+        if (installed) {
+            const std::wstring ver = st.installed.version.empty() ? L"" : L"v" + st.installed.version;
+            if (st.installed.running)
+                status = ver.empty() ? L"Running" : L"Running \u00B7 " + ver;
+            else
+                status = ver.empty() ? L"Installed" : L"Installed \u00B7 " + ver;
+            if (st.update_available)
+                status += L" \u00B7 Update";
+        } else {
+            status = L"Not installed";
+        }
+        const COLORREF status_color = st.update_available ? theme_.accent : theme_.text2;
+        if (st.installed.running) {
+            draw_status_dot(c, tx, y + 42, theme_.good);
+            txt(c, fonts_.small, status, tx + 11, y + 35, text_r, y + 49, DT_LEFT | DT_END_ELLIPSIS, status_color);
+        } else {
+            txt(c, fonts_.small, status, tx, y + 35, text_r, y + 49, DT_LEFT | DT_END_ELLIPSIS, status_color);
+        }
+        txt(c, fonts_.small, info.tagline, tx, y + 62, x + card_w - 16, y + 78, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+
+        const bool enabled = card_action_enabled(i);
+        const bool window_open = installed && st.window_visible;
+        const std::wstring blabel =
+            st.update_available ? L"Update" : (window_open ? L"Close" : (installed ? L"Open" : L"Install"));
+        const ButtonStyle bstyle = (installed && !st.update_available) ? ButtonStyle::Secondary : ButtonStyle::Primary;
+        draw_button(c, btn_l, btn_t, 82, 30, blabel, bstyle, Key{ Action::CardAction, i }, !enabled);
+    }
+}
+
+void MainWindow::paint_app_page(Canvas& c)
+{
+    const int cx = kContentX;
+    const int cw = kContentW;
+    const int app = page_app_;
+    const core::AppInfo& info = core::app_at(app);
+    const AppState& st = apps_[app];
+    const bool installed = st.installed.installed;
+
+    // Header
+    icons_.draw(c, AppIcons::app_resource(app), S(cx), S(16), S(46), installed);
+    txt(c, fonts_.app_title, info.name, cx + 60, 15, cx + cw, 47, DT_LEFT, theme_.text);
+    // Big action at the top right of every app page header: Close while the
+    // app window is open, Open when installed (hidden/silent), Install when
+    // missing.
+    const bool window_open = installed && st.window_visible;
+    const std::wstring header_label = window_open ? L"Close" : (installed ? L"Open" : L"Install");
+    const bool header_enabled = installed || (release_ready(st) && !busy());
+    const int header_bw = std::max(104, text_w(fonts_.button, header_label) + 44);
+    const int header_bl = cx + cw - header_bw;
+    const Action header_action =
+        window_open ? Action::CloseApp : (installed ? Action::OpenApp : Action::InstallApp);
+    draw_button(c, header_bl, 20, header_bw, 38, header_label,
+                window_open ? ButtonStyle::Secondary : ButtonStyle::Primary, Key{ header_action, app },
+                !header_enabled);
+    const CtrlLayout cl = compute_controls(app);
+    if (cl.visible) {
+        // Live quick-panel state as a tag next to the page title (the panel
+        // replica keeps its content aligned at the 12 px inset instead of
+        // floating an orphan chip in its top-right corner).
+        std::wstring tag;
+        COLORREF tag_fg = theme_.text2;
+        if (app == static_cast<int>(core::AppId::Apm)) {
+            const bool paused = link_bool(app, "paused", false);
+            const bool session = link_bool(app, "session", false);
+            tag = !session ? L"Idle" : (paused ? L"Paused" : L"Active");
+            tag_fg = tag == L"Active" ? theme_.good : (paused ? theme_.warn : theme_.text2);
+        } else if (app == static_cast<int>(core::AppId::Music)) {
+            const bool playing = link_bool(app, "playing", false);
+            const bool paused = link_bool(app, "paused", false);
+            tag = playing ? L"Playing" : (paused ? L"Paused" : L"Stopped");
+            tag_fg = tag == L"Playing" ? theme_.good : (paused ? theme_.warn : theme_.text2);
+        }
+        if (!tag.empty()) {
+            const int title_w = text_w(fonts_.app_title, info.name);
+            const int tag_w = text_w(fonts_.small_strong, tag) + 20;
+            const int tag_l = cx + 60 + title_w + 12;
+            const int tag_t = 20;
+            pill(c, tag_l, tag_t, tag_l + tag_w, tag_t + 22, 11, theme_.control, theme_.border);
+            txt(c, fonts_.small_strong, tag, tag_l, tag_t, tag_l + tag_w, tag_t + 22, DT_CENTER, tag_fg);
+        }
+    }
+    std::wstring sub = std::wstring(info.category);
+    sub += L" \u00B7 ";
+    sub += installed ? L"Installed" : L"Not installed";
+    if (installed && !st.installed.version.empty())
+        sub += L" v" + st.installed.version;
+    txt(c, fonts_.small, sub, cx + 60, 46, cx + cw, 62, DT_LEFT, theme_.text2);
+
+    if (cl.visible)
+        paint_controls(c, app, cl);
+
+    // Linked: panel replica column on the left, info rows stacked in the
+    // right column. Not linked: full-width rows as before.
+    const int rx = cl.visible ? cx + 324 + 16 : cx;
+    const int rw = cl.visible ? (cx + cw - rx) : cw;
+    int y = cl.visible ? 84 : 100;
+    const int row_h = 64;
+    const int gap = 8;
+
+    auto draw_row_bg = [&](int row_y) {
+        pill(c, rx, row_y, rx + rw, row_y + row_h, 12, theme_.card, theme_.border);
+    };
+    auto subtitle_clip = [&](int btn_l) { return btn_l - 12; };
+
+    // --- Row 0: app status
+    {
+        draw_row_bg(y);
+        draw_glyph_tile(c, rx + 16, y + 15, kGlyphApp);
+        txt(c, fonts_.card_title, L"Status", rx + 64, y + 12, rx + rw - 24, y + 29, DT_LEFT,
+            theme_.text);
+        std::wstring line;
+        if (installed) {
+            line = L"Installed";
+            if (!st.installed.version.empty())
+                line += L" \u00B7 v" + st.installed.version;
+            line += st.installed.running ? L" \u00B7 Running" : L" \u00B7 Not running";
+        } else {
+            line = L"Not installed on this PC";
+        }
+        txt(c, fonts_.small, line, rx + 64, y + 33, rx + rw - 24, y + 49, DT_LEFT | DT_END_ELLIPSIS,
+            installed && st.installed.running ? theme_.good : theme_.text2);
+        y += row_h + gap;
+    }
+
+    // --- Row 1: updates
+    {
+        draw_row_bg(y);
+        draw_glyph_tile(c, rx + 16, y + 15, kGlyphSync);
+        txt(c, fonts_.card_title, L"Updates", rx + 64, y + 12, rx + rw - 24, y + 29, DT_LEFT, theme_.text);
+        const RowBtn rb = row_update_button(app);
+        std::wstring line;
+        if (!installed) {
+            if (st.release_ok) {
+                line = L"Latest version v" + core::format_version(st.release.version);
+                if (const core::ReleaseAsset* asset = core::pick_install_asset(st.release)) {
+                    if (asset->size > 0)
+                        line += L" \u00B7 " + core::format_bytes(asset->size);
+                }
+            } else if (checking_) {
+                line = L"Checking the latest release\u2026";
+            } else {
+                line = L"Latest version unavailable.";
+            }
+        } else if (st.update_available) {
+            line = L"Version v" + core::format_version(st.release.version) + L" is available (installed v" +
+                   (st.installed.version.empty() ? L"?" : st.installed.version) + L").";
+        } else if (st.release_ok) {
+            line = L"You have the latest version";
+            line += st.installed.version.empty() ? L"." : L" (v" + st.installed.version + L").";
+        } else if (checking_) {
+            line = L"Checking for updates\u2026";
+        } else {
+            line = L"Could not check for updates.";
+        }
+        int bw = 0, bl = 0;
+        if (rb.visible) {
+            bw = std::max(76, text_w(fonts_.button, rb.label) + 34);
+            bl = rx + rw - 16 - bw;
+            draw_button(c, bl, y + 17, bw, 30, rb.label, rb.primary ? ButtonStyle::Primary : ButtonStyle::Secondary,
+                        Key{ rb.action, app }, !rb.enabled);
+            txt(c, fonts_.small, line, rx + 64, y + 33, subtitle_clip(bl), y + 49, DT_LEFT | DT_END_ELLIPSIS,
+                theme_.text2);
+        } else {
+            const int right = rx + rw - 24;
+            if (checking_) {
+                const std::wstring text = L"Checking\u2026";
+                const int tw = text_w(fonts_.small, text);
+                txt(c, fonts_.small, text, right - tw, y + 24, right, y + 40, DT_LEFT, theme_.text2);
+            } else if (installed && st.release_ok) {
+                const std::wstring text = L"Up to date";
+                const int tw = text_w(fonts_.small, text);
+                draw_status_dot(c, right - tw - 13, y + 32, theme_.good);
+                txt(c, fonts_.small, text, right - tw, y + 24, right, y + 40, DT_LEFT, theme_.good);
+            }
+            txt(c, fonts_.small, line, rx + 64, y + 33, right - 130, y + 49, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        }
+        y += row_h + gap;
+    }
+
+    // --- Row 2: location (installed only)
+    if (installed && !st.installed.install_dir.empty()) {
+        draw_row_bg(y);
+        draw_glyph_tile(c, rx + 16, y + 15, kGlyphFolder);
+        txt(c, fonts_.card_title, L"Install location", rx + 64, y + 12, rx + rw - 24, y + 29, DT_LEFT, theme_.text);
+        const std::wstring label = L"Open folder";
+        const int bw = std::max(76, text_w(fonts_.button, label) + 34);
+        const int bl = rx + rw - 16 - bw;
+        txt(c, fonts_.small, st.installed.install_dir, rx + 64, y + 33, subtitle_clip(bl), y + 49,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        draw_button(c, bl, y + 17, bw, 30, label, ButtonStyle::Secondary, Key{ Action::OpenFolder, app }, false);
+        y += row_h + gap;
+    }
+
+    // --- Row 3: uninstall (installed only)
+    if (installed) {
+        draw_row_bg(y);
+        draw_glyph_tile(c, rx + 16, y + 15, kGlyphDelete);
+        if (confirm_uninstall_) {
+            txt(c, fonts_.card_title, L"Uninstall " + std::wstring(info.name) + L"?", rx + 64, y + 12, rx + rw - 24,
+                y + 29, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+            txt(c, fonts_.small, L"This removes the app. Your personal files and presets are kept.", rx + 64,
+                y + 33, rx + rw - 250, y + 49, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+            const std::wstring confirm = L"Uninstall";
+            const std::wstring cancel = L"Cancel";
+            const int cw1 = std::max(70, text_w(fonts_.button, confirm) + 34);
+            const int cw2 = std::max(66, text_w(fonts_.button, cancel) + 30);
+            const int c1l = rx + rw - 16 - cw1;
+            const int c2l = c1l - 8 - cw2;
+            draw_button(c, c2l, y + 17, cw2, 30, cancel, ButtonStyle::Secondary, Key{ Action::CancelUninstall, app },
+                        busy());
+            draw_button(c, c1l, y + 17, cw1, 30, confirm, ButtonStyle::DangerSolid,
+                        Key{ Action::ConfirmUninstall, app }, busy());
+        } else {
+            txt(c, fonts_.card_title, L"Uninstall", rx + 64, y + 12, rx + rw - 24, y + 29, DT_LEFT, theme_.text);
+            const std::wstring label = L"Uninstall";
+            const int bw = std::max(84, text_w(fonts_.button, label) + 34);
+            const int bl = rx + rw - 16 - bw;
+            txt(c, fonts_.small, L"Remove " + std::wstring(info.name) + L" from this PC.", rx + 64, y + 33,
+                subtitle_clip(bl), y + 49, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+            draw_button(c, bl, y + 17, bw, 30, label, ButtonStyle::Danger, Key{ Action::AskUninstall, app }, busy());
+        }
+        y += row_h + gap;
+    }
+
+    // --- About card: right column under the info rows when linked,
+    // full width below them otherwise. Height follows the wrapped text so
+    // the card never stretches into a large empty block.
+    {
+        const int about_top = y - gap + 12;
+        const int inset = 20;
+        const int line_h = 19;
+        const int desc_w_px = S(rx + rw - inset) - S(rx + inset);
+        const int desc_h_px = measure_wrapped(c, fonts_.body, info.description, desc_w_px, S(line_h));
+        const int desc_h = MulDiv(desc_h_px, 96, dpi_);
+        const int about_h = 70 + desc_h;
+        pill(c, rx, about_top, rx + rw, about_top + about_h, 14, theme_.card, theme_.border);
+        txt(c, fonts_.label, L"ABOUT", rx + inset, about_top + 14, rx + rw - inset, about_top + 28, DT_LEFT,
+            theme_.text2);
+        txt(c, fonts_.card_title, info.tagline, rx + inset, about_top + 32, rx + rw - inset, about_top + 50,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        RECT text_rect{ S(rx + inset), S(about_top + 56), S(rx + rw - inset), S(about_top + about_h - 14) };
+        draw_wrapped(c, fonts_.body, info.description, text_rect, theme_.text2, S(line_h), 64);
+    }
+}
+
+void MainWindow::paint_settings(Canvas& c)
+{
+    const int cx = kContentX;
+    const int cw = kContentW;
+    txt(c, fonts_.page_title, L"Settings", cx, 16, cx + 400, 44, DT_LEFT, theme_.text);
+    txt(c, fonts_.small, L"LightSuite v" LIGHTSUITE_VERSION_WIDE, cx, 42, cx + 520, 60, DT_LEFT, theme_.text2);
+
+    auto draw_switch = [&](int x, int y, bool on) {
+        const COLORREF track = on ? theme_.accent : blend_color(theme_.control, theme_.text2, 0.55);
+        pill(c, x, y, x + 42, y + 24, 12, track, on ? kNoEdge : theme_.border);
+        c.fill_circle(S(x + (on ? 30 : 12)), S(y + 12), S(8), RGB(255, 255, 255));
+    };
+
+    int y = 100;
+    for (int i = 0; i < 5; ++i) {
+        const bool toggle_row = i < 2;
+        const bool mode_row = i == 2;
+        const Action row_action = i == 0 ? Action::ToggleStartup : Action::ToggleStartupChecks;
+        const bool hover = toggle_row && hover_ == Key{ row_action, 0 };
+        pill(c, cx, y, cx + cw, y + 64, 12, hover ? style_hover_card(theme_) : theme_.card,
+             hover ? blend_color(theme_.border, theme_.accent, 0.3) : theme_.border);
+
+        const wchar_t* glyph = i == 0 ? kGlyphStartup
+                              : i == 1 ? kGlyphSync
+                              : i == 2 ? kGlyphApp
+                              : i == 3 ? kGlyphFolder
+                                       : kGlyphLink;
+        draw_glyph_tile(c, cx + 16, y + 15, glyph);
+
+        std::wstring title, line;
+        if (i == 0) {
+            title = L"Start with Windows";
+            line = L"Open LightSuite minimized to the tray when you sign in.";
+        } else if (i == 1) {
+            title = L"Check for updates on start";
+            line = L"Look for new app releases when LightSuite opens.";
+        } else if (i == 2) {
+            title = L"Start installed apps";
+            line = L"Silent: no window or tray icons. Minimized: hidden in the tray. "
+                   L"Off: LightSuite is only a launcher.";
+        } else if (i == 3) {
+            title = L"Data folder";
+            line = platform::suite_data_dir();
+        } else {
+            title = L"LightSuite on GitHub";
+            line = L"github.com/LightSuite";
+        }
+        txt(c, fonts_.card_title, title, cx + 64, y + 12, cx + cw - 24, y + 29, DT_LEFT | DT_END_ELLIPSIS,
+            theme_.text);
+
+        if (mode_row) {
+            const int seg_w = 78, seg_gap = 4;
+            const int group_l = cx + cw - 16 - (3 * seg_w + 2 * seg_gap);
+            static const wchar_t* const kModes[3] = { L"Silent", L"Minimized", L"Off" };
+            const int current = settings_.start_mode == core::StartMode::Minimized
+                                    ? 1
+                                    : (settings_.start_mode == core::StartMode::Off ? 2 : 0);
+            for (int s = 0; s < 3; ++s) {
+                const int l = group_l + s * (seg_w + seg_gap);
+                const bool active = s == current;
+                const bool seg_hover = !active && hover_ == Key{ Action::SetStartMode, s };
+                if (active)
+                    pill(c, l, y + 18, l + seg_w, y + 46, 8, theme_.accent, kNoEdge);
+                else
+                    pill(c, l, y + 18, l + seg_w, y + 46, 8,
+                         seg_hover ? style_hover_fill(theme_) : theme_.control, theme_.border);
+                txt(c, fonts_.small_strong, kModes[s], l, y + 18, l + seg_w, y + 46, DT_CENTER,
+                    active ? theme_.on_accent : theme_.text2);
+            }
+            txt(c, fonts_.small, line, cx + 64, y + 33, group_l - 12, y + 49, DT_LEFT | DT_END_ELLIPSIS,
+                theme_.text2);
+        } else if (toggle_row) {
+            const bool on = i == 0 ? settings_.start_with_windows : settings_.check_updates_on_start;
+            draw_switch(cx + cw - 16 - 42, y + 20, on);
+            txt(c, fonts_.small, line, cx + 64, y + 33, cx + cw - 16 - 54, y + 49, DT_LEFT | DT_END_ELLIPSIS,
+                theme_.text2);
+        } else {
+            const std::wstring label = i == 3 ? L"Open folder" : L"Open";
+            const int bw = std::max(76, text_w(fonts_.button, label) + 34);
+            const int bl = cx + cw - 16 - bw;
+            const Action action = i == 3 ? Action::OpenDataFolder : Action::OpenGithub;
+            txt(c, fonts_.small, line, cx + 64, y + 33, bl - 12, y + 49, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+            draw_button(c, bl, y + 17, bw, 30, label, ButtonStyle::Secondary, Key{ action, 0 }, false);
+        }
+        y += 64 + 8;
+    }
+}
+
+void MainWindow::paint_strip(Canvas& c)
+{
+    const int cx = kContentX;
+    const int cw = kContentW;
+    const int top = 574;
+    const int h = 44;
+    const bool working = job_active_ || batch_active_;
+    if (!working && !notice_visible_)
+        return;
+
+    pill(c, cx, top, cx + cw, top + h, 12, theme_.card, theme_.border);
+    if (working) {
+        std::wstring text = job_status_.empty() ? (batch_active_ ? L"Working\u2026" : L"Preparing\u2026") : job_status_;
+        int right = cx + cw - 16;
+        const bool cancelable = job_active_ && job_type_ == JobType::Install && job_percent_ >= 0 &&
+                                !job_cancel_.load();
+        if (cancelable) {
+            const int bw = 70;
+            right -= bw + 10;
+            draw_button(c, cx + cw - 16 - bw, top + 8, bw, 28, L"Cancel", ButtonStyle::Secondary,
+                        Key{ Action::CancelJob, 0 }, false);
+        }
+        if (job_percent_ >= 0)
+            text += L"  " + std::to_wstring(job_percent_) + L"%";
+        txt(c, fonts_.icons, kGlyphSync, cx + 16, top, cx + 36, top + h, DT_CENTER, theme_.accent);
+        txt(c, fonts_.body, text, cx + 44, top + 6, right - 8, top + (job_percent_ >= 0 ? 32 : h - 6),
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        if (job_percent_ >= 0) {
+            const int bar_l = cx + 44;
+            const int bar_r = cx + cw - 20;
+            const int pct = std::max(0, std::min(100, job_percent_));
+            c.round_fill(S(bar_l), S(top + h - 12), S(bar_r), S(top + h - 8), S(2),
+                         blend_color(theme_.control, theme_.border, 0.5));
+            if (pct > 0) {
+                const int fill_r = bar_l + std::max(4, (bar_r - bar_l) * pct / 100);
+                c.round_fill(S(bar_l), S(top + h - 12), S(fill_r), S(top + h - 8), S(2), theme_.accent);
+            }
+        }
+    } else {
+        const wchar_t* glyph = notice_error_ ? kGlyphWarning : kGlyphCheck;
+        const COLORREF color = notice_error_ ? theme_.bad : theme_.good;
+        txt(c, fonts_.icons, glyph, cx + 16, top, cx + 36, top + h, DT_CENTER, color);
+        txt(c, fonts_.body, notice_, cx + 44, top, cx + cw - 16, top + h, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+    }
+}
+
+// --------------------------------------------------------------- tray / quick --
+
+void MainWindow::add_tray_icon()
+{
+    if (tray_added_)
+        remove_tray_icon();
+    ZeroMemory(&nid_, sizeof(nid_));
+    nid_.cbSize = sizeof(nid_);
+    nid_.hWnd = hwnd_;
+    nid_.uID = 1;
+    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid_.uCallbackMessage = WM_APP_TRAY;
+    const int cx = GetSystemMetrics(SM_CXSMICON);
+    const int cy = GetSystemMetrics(SM_CYSMICON);
+    nid_.hIcon = static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(AppIcons::kSuite), IMAGE_ICON, cx, cy,
+                                               LR_DEFAULTCOLOR));
+    if (!nid_.hIcon)
+        nid_.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(AppIcons::kSuite));
+    wcsncpy(nid_.szTip, L"LightSuite", 127);
+    nid_.szTip[127] = 0;
+    tray_added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+    update_tray_tip();
+}
+
+void MainWindow::remove_tray_icon()
+{
+    if (!tray_added_)
+        return;
+    Shell_NotifyIconW(NIM_DELETE, &nid_);
+    if (nid_.hIcon) {
+        DestroyIcon(nid_.hIcon);
+        nid_.hIcon = nullptr;
+    }
+    tray_added_ = false;
+}
+
+void MainWindow::update_tray_tip()
+{
+    if (!tray_added_)
+        return;
+    std::wstring tip = L"LightSuite v" LIGHTSUITE_VERSION_WIDE L" - " + std::to_wstring(installed_count()) +
+                       L"/5 installed";
+    const int u = update_count();
+    if (u > 0)
+        tip += L" - " + std::to_wstring(u) + (u == 1 ? L" update" : L" updates");
+    wcsncpy(nid_.szTip, tip.c_str(), 127);
+    nid_.szTip[127] = 0;
+    nid_.uFlags = NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+}
+
+void MainWindow::on_tray_message(WPARAM wp, LPARAM lp)
+{
+    (void)wp;
+    // Legacy packing like every other Light app (no NIM_SETVERSION): event in
+    // LOWORD(lParam), same pattern LightMusic/LightAPM use.
+    const UINT ev = LOWORD(lp);
+    if (ev == WM_LBUTTONDBLCLK) {
+        if (tray_click_pending_) {
+            KillTimer(hwnd_, 2);
+            tray_click_pending_ = false;
+        }
+        tray_last_dblclick_tick_ = GetTickCount();
+        hide_quick_panel();
+        show_main(kShowDefault);
+        return;
+    }
+    if (ev == WM_LBUTTONUP) {
+        // Do not arm the single-click timer right after a double-click: the
+        // trailing UP of a double-click would otherwise pop the quick panel
+        // over the main window it just opened.
+        if (GetTickCount() - tray_last_dblclick_tick_ >
+            static_cast<DWORD>(GetDoubleClickTime())) {
+            if (!tray_click_pending_) {
+                tray_click_pending_ = true;
+                SetTimer(hwnd_, 2, GetDoubleClickTime(), nullptr);
+            }
+        }
+        return;
+    }
+    if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+        if (tray_click_pending_) {
+            KillTimer(hwnd_, 2);
+            tray_click_pending_ = false;
+        }
+        show_tray_menu();
+        return;
+    }
+}
+
+void MainWindow::show_tray_menu()
+{
+    HMENU menu = CreatePopupMenu();
+    if (!menu)
+        return;
+    AppendMenuW(menu, MF_STRING, 1, L"Open LightSuite");
+    AppendMenuW(menu, MF_STRING | ((busy() || checking_) ? MF_GRAYED : 0), 2, L"Check for updates");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3, L"Quit LightSuite");
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd_);
+    const int cmd = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, hwnd_, nullptr);
+    PostMessageW(hwnd_, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (cmd == 1) {
+        hide_quick_panel();
+        show_main(kShowDefault);
+    } else if (cmd == 2) {
+        if (!busy())
+            start_check(true, true);
+    } else if (cmd == 3) {
+        quit_app();
+    }
+}
+
+void MainWindow::toggle_quick_panel()
+{
+    if (quick_visible_) {
+        hide_quick_panel();
+        return;
+    }
+    const DWORD now = GetTickCount();
+    if (now - quick_hidden_tick_ < static_cast<DWORD>(GetDoubleClickTime()) + 300)
+        return;
+    show_quick_panel();
+}
+
+void MainWindow::hide_quick_panel()
+{
+    if (!quick_hwnd_)
+        return;
+    if (quick_visible_ || IsWindowVisible(quick_hwnd_)) {
+        ShowWindow(quick_hwnd_, SW_HIDE);
+        quick_hidden_tick_ = GetTickCount();
+    }
+    quick_visible_ = false;
+    quick_hover_ = Key{};
+    quick_pressed_ = Key{};
+    quick_tracking_ = false;
+}
+
+void MainWindow::show_quick_panel()
+{
+    if (!quick_hwnd_)
+        return;
+    // The tray click only toggles the quick panel: the main window is never
+    // opened or hidden here (if it is visible it simply stays behind the
+    // topmost panel; if it is hidden in the tray it stays hidden).
+    const int w = 348;
+    const bool has_job = job_active_ || batch_active_;
+    const int rows_bottom = 60 + 5 * 46 + 4 * 4; // 306
+    const int footer_top = rows_bottom + 6 + (has_job ? 24 : 0);
+    const int h_logical = footer_top + 34 + 12; // 358 or 382
+    const int pw = S(w);
+    const int ph = S(h_logical);
+
+    POINT anchor{};
+    GetCursorPos(&anchor);
+    HMONITOR mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT work{};
+    if (GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    }
+    const int margin = S(8);
+    int x = work.right - pw - margin;
+    int y = work.bottom - ph - margin;
+    if (x < work.left + margin)
+        x = work.left + margin;
+    if (y < work.top + margin)
+        y = work.top + margin;
+
+    SetWindowPos(quick_hwnd_, HWND_TOPMOST, x, y, pw, ph, SWP_SHOWWINDOW);
+    HRGN rgn = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, S(32), S(32));
+    if (rgn)
+        SetWindowRgn(quick_hwnd_, rgn, TRUE);
+    quick_rebuild_hot();
+    quick_visible_ = true;
+    quick_hover_ = Key{};
+    quick_pressed_ = Key{};
+    quick_tracking_ = false;
+    InvalidateRect(quick_hwnd_, nullptr, FALSE);
+    UpdateWindow(quick_hwnd_);
+    force_foreground(quick_hwnd_);
+    SetFocus(quick_hwnd_);
+}
+
+void MainWindow::quick_rebuild_hot()
+{
+    quick_hots_.clear();
+    const int w = 348;
+    const bool has_job = job_active_ || batch_active_;
+    const int rows_bottom = 306;
+    const int footer_top = rows_bottom + 6 + (has_job ? 24 : 0);
+    if (!busy() && !checking_)
+        quick_hots_.push_back(Hot{ RECT{ w - 44, 12, w - 12, 40 }, Action::CheckUpdates, 0 });
+    for (int i = 0; i < kAppCount; ++i) {
+        const int y = 60 + i * 50;
+        quick_hots_.push_back(Hot{ RECT{ 10, y, w - 10, y + 46 }, Action::NavApp, i });
+        if (card_action_enabled(i))
+            quick_hots_.push_back(Hot{ RECT{ w - 98, y + 9, w - 22, y + 37 }, Action::CardAction, i });
+    }
+    quick_hots_.push_back(Hot{ RECT{ 12, footer_top, w - 12, footer_top + 34 }, Action::PanelOpenMain, 0 });
+}
+
+MainWindow::Key MainWindow::find_quick_hot(int x, int y) const
+{
+    const int lx = MulDiv(x, 96, dpi_);
+    const int ly = MulDiv(y, 96, dpi_);
+    for (auto it = quick_hots_.rbegin(); it != quick_hots_.rend(); ++it) {
+        if (lx >= it->r.left && lx < it->r.right && ly >= it->r.top && ly < it->r.bottom)
+            return Key{ it->action, it->arg };
+    }
+    return Key{};
+}
+
+void MainWindow::quick_activate(const Hot& hot)
+{
+    switch (hot.action) {
+    case Action::CheckUpdates:
+        if (!busy() && !checking_)
+            start_check(true, true);
+        break;
+    case Action::NavApp:
+        page_ = Page::App;
+        page_app_ = hot.arg;
+        confirm_uninstall_ = false;
+        hide_quick_panel();
+        show_main(kShowAppBase + hot.arg);
+        break;
+    case Action::CardAction: {
+        const int app = hot.arg;
+        const bool opens_only = apps_[app].installed.installed && !apps_[app].update_available;
+        activate_app_primary(app);
+        if (opens_only) {
+            hide_quick_panel();
+        } else if (quick_visible_) {
+            quick_rebuild_hot();
+            show_quick_panel();
+        }
+        break;
+    }
+    case Action::PanelOpenMain:
+        hide_quick_panel();
+        show_main(kShowDefault);
+        break;
+    default:
+        break;
+    }
+}
+
+void MainWindow::quick_on_mouse_move(int x, int y)
+{
+    const Key k = find_quick_hot(x, y);
+    if (k != quick_hover_) {
+        quick_hover_ = k;
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+    }
+    if (!quick_tracking_) {
+        TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, quick_hwnd_, 0 };
+        TrackMouseEvent(&t);
+        quick_tracking_ = true;
+    }
+}
+
+void MainWindow::quick_on_lbutton_down(int x, int y)
+{
+    SetFocus(quick_hwnd_);
+    quick_pressed_ = find_quick_hot(x, y);
+    InvalidateRect(quick_hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::quick_on_lbutton_up(int x, int y)
+{
+    const Key pressed = quick_pressed_;
+    quick_pressed_ = Key{};
+    const Key k = find_quick_hot(x, y);
+    if (pressed.valid() && k == pressed) {
+        Hot copy{};
+        bool found = false;
+        for (auto it = quick_hots_.rbegin(); it != quick_hots_.rend(); ++it) {
+            if (it->action == k.action && it->arg == k.arg) {
+                copy = *it;
+                found = true;
+                break;
+            }
+        }
+        if (found)
+            quick_activate(copy);
+    }
+    if (quick_hwnd_)
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+}
+
+LRESULT MainWindow::quick_proc(UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(quick_hwnd_, &ps);
+        RECT rc{};
+        GetClientRect(quick_hwnd_, &rc);
+        paint_quick(dc, rc.right, rc.bottom);
+        EndPaint(quick_hwnd_, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        quick_on_mouse_move(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        return 0;
+    case WM_MOUSELEAVE:
+        quick_tracking_ = false;
+        if (quick_hover_.valid()) {
+            quick_hover_ = Key{};
+            InvalidateRect(quick_hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && quick_hover_.valid()) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        quick_on_lbutton_down(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        return 0;
+    case WM_LBUTTONUP:
+        quick_on_lbutton_up(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE && quick_visible_)
+            hide_quick_panel();
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) {
+            hide_quick_panel();
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        hide_quick_panel();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(quick_hwnd_, msg, wp, lp);
+}
+
+void MainWindow::paint_quick(HDC dc, int w, int h)
+{
+    Canvas c;
+    if (!c.begin(dc, w, h, theme_.card, dpi_))
+        return;
+
+    // Swap hover/pressed to the quick panel's own input state while reusing
+    // the shared button painter.
+    const Key saved_hover = hover_;
+    const Key saved_pressed = pressed_;
+    hover_ = quick_hover_;
+    pressed_ = quick_pressed_;
+
+    c.ring(0, 0, w, h, S(16), std::max(1, S(1)), theme_.border, theme_.card);
+
+    icons_.draw(c, AppIcons::kSuite, S(14), S(12), S(26), true);
+    txt(c, fonts_.brand, L"LightSuite", 50, 11, 290, 27, DT_LEFT, theme_.text);
+    std::wstring sub = std::to_wstring(installed_count()) + L" of 5 installed";
+    const int upd = update_count();
+    if (upd > 0)
+        sub += L" \u00B7 " + std::to_wstring(upd) + (upd == 1 ? L" update" : L" updates");
+    txt(c, fonts_.small, sub, 50, 27, 300, 41, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+
+    const Key check_key{ Action::CheckUpdates, 0 };
+    const bool check_hover = quick_hover_ == check_key && !busy() && !checking_;
+    if (check_hover)
+        pill(c, 304, 12, 336, 40, 8, style_hover_fill(theme_), kNoEdge);
+    txt(c, fonts_.icons, kGlyphRefresh, 304, 12, 336, 40, DT_CENTER,
+        check_hover ? theme_.accent : theme_.text2);
+
+    for (int i = 0; i < kAppCount; ++i) {
+        const core::AppInfo& info = core::app_at(i);
+        const AppState& st = apps_[i];
+        const int y = 60 + i * 50;
+        const bool installed = st.installed.installed;
+        const bool row_hover = quick_hover_ == Key{ Action::NavApp, i };
+        if (row_hover)
+            pill(c, 10, y, w - 10, y + 46, 10, style_hover_card(theme_), kNoEdge);
+        icons_.draw(c, AppIcons::app_resource(i), S(22), S(y + 10), S(24), installed);
+
+        txt(c, fonts_.body_strong, info.name, 56, y + 5, 244, y + 21, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        std::wstring line;
+        COLORREF line_color = theme_.text2;
+        if (installed) {
+            if (st.update_available) {
+                line = L"Update v" + core::format_version(st.release.version) + L" available";
+                line_color = theme_.accent;
+            } else if (st.installed.running) {
+                line = L"Running";
+                if (!st.installed.version.empty())
+                    line += L" \u00B7 v" + st.installed.version;
+            } else {
+                line = L"Installed";
+                if (!st.installed.version.empty())
+                    line += L" \u00B7 v" + st.installed.version;
+            }
+        } else {
+            line = L"Not installed";
+        }
+        txt(c, fonts_.small, line, 56, y + 24, 244, y + 38, DT_LEFT | DT_END_ELLIPSIS, line_color);
+
+        const bool enabled = card_action_enabled(i);
+        const bool window_open = installed && st.window_visible;
+        const std::wstring blabel =
+            st.update_available ? L"Update" : (window_open ? L"Close" : (installed ? L"Open" : L"Install"));
+        const ButtonStyle bstyle = (installed && !st.update_available) ? ButtonStyle::Secondary : ButtonStyle::Primary;
+        draw_button(c, 250, y + 9, 76, 28, blabel, bstyle, Key{ Action::CardAction, i }, !enabled);
+    }
+
+    const bool has_job = job_active_ || batch_active_;
+    if (has_job) {
+        std::wstring text = job_status_.empty() ? (batch_active_ ? L"Working\u2026" : L"Preparing\u2026") : job_status_;
+        if (job_percent_ >= 0)
+            text += L"  " + std::to_wstring(job_percent_) + L"%";
+        txt(c, fonts_.small, text, 14, 310, w - 14, 330, DT_LEFT | DT_END_ELLIPSIS, theme_.accent);
+    }
+    const int footer_top = has_job ? 336 : 312;
+    draw_button(c, 12, footer_top, w - 24, 34, L"Open LightSuite", ButtonStyle::Secondary, Key{ Action::PanelOpenMain, 0 },
+                false);
+
+    hover_ = saved_hover;
+    pressed_ = saved_pressed;
+    c.end(0, 0);
+}
+
+// ------------------------------------------------------------ startup splash --
+
+void MainWindow::show_startup_splash()
+{
+    if (!hwnd_)
+        return;
+    static const int kW = 420;
+    static const int kH = 156;
+    const int sw = S(kW);
+    const int sh = S(kH);
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int x = work.left + ((work.right - work.left) - sw) / 2;
+    const int y = work.top + ((work.bottom - work.top) - sh) / 2;
+    splash_apps_ = startup_wait_;
+    startup_tick_ = GetTickCount();
+    splash_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kSplashClass, L"LightSuite", WS_POPUP, x, y,
+                                   sw, sh, nullptr, nullptr, instance_, this);
+    if (!splash_hwnd_) {
+        // No splash available: show the window right away and let the live
+        // cards fill in as the apps come online.
+        startup_wait_.fill(false);
+        splash_apps_.fill(false);
+        ShowWindow(hwnd_, SW_SHOWNORMAL);
+        force_foreground(hwnd_);
+        UpdateWindow(hwnd_);
+        return;
+    }
+    HRGN rgn = CreateRoundRectRgn(0, 0, sw + 1, sh + 1, S(32), S(32));
+    if (rgn)
+        SetWindowRgn(splash_hwnd_, rgn, TRUE);
+    ShowWindow(splash_hwnd_, SW_SHOW);
+    force_foreground(splash_hwnd_);
+    InvalidateRect(splash_hwnd_, nullptr, FALSE);
+    UpdateWindow(splash_hwnd_);
+    SetTimer(hwnd_, 5, 120, nullptr);
+}
+
+void MainWindow::poll_startup_wait()
+{
+    poll_links();
+    const DWORD elapsed = GetTickCount() - startup_tick_;
+    bool any_pending = false;
+    for (int i = 0; i < kAppCount; ++i) {
+        if (!startup_wait_[static_cast<size_t>(i)])
+            continue;
+        AppState& a = apps_[i];
+        const core::AppInfo& info = core::app_at(i);
+        if (minimize_phase_[static_cast<size_t>(i)] != 0) {
+            // Minimized mode sweep: once the app is up, surface it (tray icon
+            // restored by its own show_window unsilence) and minimize its main
+            // window so it lands minimized in the taskbar. Already visible
+            // windows are just minimized.
+            if (elapsed > 4500) {
+                minimize_phase_[static_cast<size_t>(i)] = 0;
+                startup_wait_[static_cast<size_t>(i)] = false;
+                continue;
+            }
+            if (minimize_phase_[static_cast<size_t>(i)] == 1) {
+                if (a.installed.running) {
+                    if (platform::app_window_visible(info)) {
+                        platform::app_minimize_window(info);
+                        minimize_phase_[static_cast<size_t>(i)] = 0;
+                        startup_wait_[static_cast<size_t>(i)] = false;
+                        silent_running_[static_cast<size_t>(i)] = false;
+                        continue;
+                    }
+                    platform::app_request_show(info);
+                    minimize_phase_[static_cast<size_t>(i)] = 2;
+                }
+            } else if (platform::app_minimize_window(info)) {
+                minimize_phase_[static_cast<size_t>(i)] = 0;
+                startup_wait_[static_cast<size_t>(i)] = false;
+                silent_running_[static_cast<size_t>(i)] = false;
+                continue;
+            }
+            any_pending = true;
+            continue;
+        }
+        // Ready when the app publishes fresh LightLink state; if it is up but
+        // slow to link, or never came up, stop blocking the suite after a
+        // short grace period.
+        if (a.link.linked || (a.installed.running && elapsed > 2500) || (!a.installed.running && elapsed > 1800)) {
+            startup_wait_[static_cast<size_t>(i)] = false;
+            continue;
+        }
+        any_pending = true;
+    }
+    if (splash_hwnd_)
+        InvalidateRect(splash_hwnd_, nullptr, FALSE);
+    if (!any_pending || elapsed > 7000)
+        finish_startup_splash();
+}
+
+void MainWindow::finish_startup_splash()
+{
+    KillTimer(hwnd_, 5);
+    startup_wait_.fill(false);
+    minimize_phase_.fill(0);
+    if (splash_hwnd_) {
+        HWND splash = splash_hwnd_;
+        splash_hwnd_ = nullptr;
+        DestroyWindow(splash);
+    }
+    if (!start_minimized_ && hwnd_ && !IsWindowVisible(hwnd_)) {
+        ShowWindow(hwnd_, SW_SHOWNORMAL);
+        force_foreground(hwnd_);
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        UpdateWindow(hwnd_);
+    }
+}
+
+void MainWindow::paint_splash(HDC dc, int w, int h)
+{
+    Canvas c;
+    if (!c.begin(dc, w, h, theme_.card, dpi_))
+        return;
+    const int W = 420;
+    c.ring(0, 0, w, h, S(16), std::max(1, S(1)), theme_.border, theme_.card);
+    icons_.draw(c, AppIcons::kSuite, S(20), S(18), S(34), true);
+    txt(c, fonts_.hero_title, L"LightSuite", 66, 14, W - 20, 36, DT_LEFT, theme_.text);
+    txt(c, fonts_.small, L"Starting your apps in the background\u2026", 66, 37, W - 20, 53, DT_LEFT,
+        theme_.text2);
+
+    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner" };
+    const int inner = blend_color(theme_.card, theme_.bg, 0.45);
+    int total = 0;
+    int done = 0;
+    for (int i = 0; i < kAppCount; ++i) {
+        if (splash_apps_[static_cast<size_t>(i)]) {
+            ++total;
+            if (!startup_wait_[static_cast<size_t>(i)])
+                ++done;
+        }
+    }
+    const int cell_w = 72;
+    int cx = (W - total * cell_w) / 2;
+    for (int i = 0; i < kAppCount; ++i) {
+        if (!splash_apps_[static_cast<size_t>(i)])
+            continue;
+        const int tx = cx + (cell_w - 40) / 2;
+        const bool ready = !startup_wait_[static_cast<size_t>(i)];
+        pill(c, tx, 70, tx + 40, 110, 10, inner, theme_.border);
+        icons_.draw(c, AppIcons::app_resource(i), S(tx + 8), S(78), S(24), true);
+        txt(c, fonts_.small, kShort[i], cx, 114, cx + cell_w, 130, DT_CENTER, ready ? theme_.text : theme_.text2);
+        if (ready) {
+            c.fill_circle(S(tx + 34), S(76), S(7), theme_.good);
+            txt(c, fonts_.icons_small, kGlyphCheck, tx + 27, 68, tx + 43, 84, DT_CENTER, RGB(255, 255, 255));
+        }
+        cx += cell_w;
+    }
+
+    const int bar_l = 20;
+    const int bar_r = W - 20;
+    const int bar_y = 138;
+    c.round_fill(S(bar_l), S(bar_y), S(bar_r), S(bar_y + 4), S(2), blend_color(theme_.control, theme_.border, 0.5));
+    if (total > 0 && done > 0) {
+        const int fill_r = bar_l + std::max(4, (bar_r - bar_l) * done / total);
+        c.round_fill(S(bar_l), S(bar_y), S(fill_r), S(bar_y + 4), S(2), theme_.accent);
+    }
+    c.end(0, 0);
+}
+
+LRESULT MainWindow::splash_proc(UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(splash_hwnd_, &ps);
+        RECT rc{};
+        GetClientRect(splash_hwnd_, &rc);
+        paint_splash(dc, rc.right, rc.bottom);
+        EndPaint(splash_hwnd_, &ps);
+        return 0;
+    }
+    case WM_LBUTTONUP:
+    case WM_KEYDOWN:
+        finish_startup_splash();
+        return 0;
+    case WM_CLOSE:
+        finish_startup_splash();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(splash_hwnd_, msg, wp, lp);
+}
+
+// ------------------------------------------------------------------ window ---
+
+LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (taskbar_created_msg_ && msg == taskbar_created_msg_) {
+        tray_added_ = false;
+        add_tray_icon();
+        return 0;
+    }
+    switch (msg) {
+    case WM_CREATE:
+        add_tray_icon();
+        SetTimer(hwnd_, 4, 250, nullptr);
+        return 0;
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED) {
+            rebuild_hot();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    case WM_DPICHANGED: {
+        dpi_ = static_cast<int>(HIWORD(wp));
+        if (dpi_ < 96)
+            dpi_ = 96;
+        fonts_ = make_suite_fonts(dpi_);
+        reload_theme_fonts();
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        if (quick_visible_)
+            hide_quick_panel();
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+        if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+            reload_theme_fonts();
+            rebuild_hot();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            if (quick_visible_ && quick_hwnd_)
+                InvalidateRect(quick_hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd_, &ps);
+        RECT rc{};
+        GetClientRect(hwnd_, &rc);
+        paint(dc, rc.right, rc.bottom);
+        EndPaint(hwnd_, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        const int x = GET_X_LPARAM(lp);
+        const int y = GET_Y_LPARAM(lp);
+        if (drag_slider_ >= 0) {
+            const int value = slider_value_from_x(drag_slider_, MulDiv(x, 96, dpi_));
+            if (value != drag_value_) {
+                drag_value_ = value;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+        const Key k = find_hot(x, y);
+        if (k != hover_) {
+            hover_ = k;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        if (!mouse_tracking_) {
+            TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, hwnd_, 0 };
+            TrackMouseEvent(&t);
+            mouse_tracking_ = true;
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        mouse_tracking_ = false;
+        if (hover_.valid()) {
+            hover_ = Key{};
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && hover_.valid() && hover_.action != Action::Slider) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        SetFocus(hwnd_);
+        const int x = GET_X_LPARAM(lp);
+        const int y = GET_Y_LPARAM(lp);
+        const Key k = find_hot(x, y);
+        if (k.action == Action::Slider) {
+            begin_slider_drag(k.arg, MulDiv(x, 96, dpi_));
+            if (drag_slider_ >= 0)
+                SetCapture(hwnd_);
+            pressed_ = Key{};
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        pressed_ = k;
+        if (k.valid())
+            SetCapture(hwnd_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        const int x = GET_X_LPARAM(lp);
+        const int y = GET_Y_LPARAM(lp);
+        if (drag_slider_ >= 0) {
+            const int id = drag_slider_;
+            drag_value_ = slider_value_from_x(id, MulDiv(x, 96, dpi_));
+            finish_slider_drag();
+            if (GetCapture() == hwnd_)
+                ReleaseCapture();
+            return 0;
+        }
+        const Key pressed = pressed_;
+        pressed_ = Key{};
+        if (GetCapture() == hwnd_)
+            ReleaseCapture();
+        const Key k = find_hot(x, y);
+        if (pressed.valid() && k == pressed) {
+            Hot copy{};
+            bool found = false;
+            for (auto it = hots_.rbegin(); it != hots_.rend(); ++it) {
+                if (it->action == pressed.action && it->arg == pressed.arg) {
+                    copy = *it;
+                    found = true;
+                    break;
+                }
+            }
+            if (found)
+                activate(copy);
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (pressed_.valid() || drag_slider_ >= 0) {
+            pressed_ = Key{};
+            drag_slider_ = -1;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE && confirm_uninstall_) {
+            confirm_uninstall_ = false;
+            rebuild_hot();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (wp == VK_ESCAPE &&
+            (confirm_mon_reset_ || confirm_apm_reset_ || confirm_apo_discard_ || confirm_cleaner_boost_)) {
+            confirm_mon_reset_ = false;
+            confirm_apm_reset_ = false;
+            confirm_apo_discard_ = false;
+            confirm_cleaner_boost_ = false;
+            rebuild_hot();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    case WM_TIMER:
+        if (wp == 1) {
+            clear_notice();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (wp == 4) {
+            poll_links();
+            return 0;
+        }
+        if (wp == 5) {
+            poll_startup_wait();
+            return 0;
+        }
+        if (wp == 2) {
+            KillTimer(hwnd_, 2);
+            if (tray_click_pending_) {
+                tray_click_pending_ = false;
+                toggle_quick_panel();
+            }
+            return 0;
+        }
+        break;
+    case WM_APP_RELEASE:
+        on_release_result(reinterpret_cast<CheckResult*>(lp));
+        return 0;
+    case WM_APP_CHECK_DONE:
+        on_check_done();
+        return 0;
+    case WM_APP_JOB_UPDATE:
+        on_job_update_message();
+        return 0;
+    case WM_APP_JOB_DONE:
+        on_job_done_message();
+        return 0;
+    case WM_APP_TRAY:
+        on_tray_message(wp, lp);
+        return 0;
+    case WM_APP_SHOW:
+        show_main(static_cast<int>(wp));
+        return 0;
+    case WM_APP_QUIT_REQUEST:
+        quit_app();
+        return 0;
+    case WM_CLOSE:
+        if (!shutting_down_) {
+            hide_quick_panel();
+            ShowWindow(hwnd_, SW_HIDE);
+        }
+        return 0;
+    case WM_DESTROY:
+        shutting_down_ = true;
+        remove_tray_icon();
+        KillTimer(hwnd_, 1);
+        KillTimer(hwnd_, 2);
+        KillTimer(hwnd_, 4);
+        KillTimer(hwnd_, 5);
+        clear_slider_state();
+        if (splash_hwnd_ && IsWindow(splash_hwnd_)) {
+            DestroyWindow(splash_hwnd_);
+            splash_hwnd_ = nullptr;
+        }
+        if (quick_hwnd_ && IsWindow(quick_hwnd_)) {
+            DestroyWindow(quick_hwnd_);
+            quick_hwnd_ = nullptr;
+        }
+        if (job_thread_.joinable())
+            job_thread_.detach();
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd_, msg, wp, lp);
+}
