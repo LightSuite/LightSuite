@@ -98,7 +98,11 @@ int main()
         FindClose(ff);
     }
 
-    check(lightlink_init(key.c_str()) == 1, "init creates link directories");
+    const int init_ok = lightlink_init(key.c_str());
+    if (!init_ok)
+        std::printf("init failed: LOCALAPPDATA=%s temp=%s err=%lu\n", local_app_data().c_str(), temp_base,
+                    static_cast<unsigned long>(GetLastError()));
+    check(init_ok == 1, "init creates link directories");
 
     LightLinkState st;
     lightlink_state_clear(&st);

@@ -64,14 +64,30 @@ static int ll_ensure_dir(const char* path)
 static int ll_ensure_tree(const char* path)
 {
     char tmp[MAX_PATH];
-    size_t len, i;
+    size_t len, i, start;
     if (!path)
         return 0;
     len = strlen(path);
     if (len == 0 || len >= MAX_PATH)
         return 0;
     memcpy(tmp, path, len + 1);
-    for (i = 1; i < len; ++i) {
+    /* Never try to create a drive root ("X:" or "X:\") or a UNC share root:
+       CreateDirectory fails there on some systems (non-current drive, CI). */
+    start = 0;
+    if (len >= 3 && tmp[1] == ':' && (tmp[2] == '\\' || tmp[2] == '/')) {
+        start = 3;
+    } else if (len >= 2 && tmp[0] == '\\' && tmp[1] == '\\') {
+        int seps = 0;
+        for (i = 2; i < len; ++i) {
+            if (tmp[i] == '\\' || tmp[i] == '/') {
+                if (++seps == 2) {
+                    start = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+    for (i = start; i < len; ++i) {
         if (tmp[i] == '\\' || tmp[i] == '/') {
             char saved = tmp[i];
             tmp[i] = '\0';
