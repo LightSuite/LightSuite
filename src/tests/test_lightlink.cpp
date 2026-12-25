@@ -27,6 +27,13 @@ void check(bool cond, const char* what)
     }
 }
 
+void check_str(const char* actual, const char* expected, const char* what)
+{
+    check(actual != nullptr && std::strcmp(actual, expected) == 0, what);
+}
+
+#define CHECK_STR(actual, expected, what) check_str((actual), (expected), (what))
+
 struct Collector {
     std::vector<std::string> calls;
 };
@@ -44,10 +51,38 @@ std::string local_app_data()
     return n > 0 && n < MAX_PATH ? std::string(buf) : std::string();
 }
 
+void remove_tree_a(const std::string& dir)
+{
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (std::strcmp(fd.cFileName, ".") == 0 || std::strcmp(fd.cFileName, "..") == 0)
+                continue;
+            const std::string child = dir + "\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                remove_tree_a(child);
+            else
+                DeleteFileA(child.c_str());
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(dir.c_str());
+}
+
 } // namespace
 
 int main()
 {
+    // Isolate the test from the real user LightLink folder: point
+    // LOCALAPPDATA at a unique temp sandbox before any lightlink_* call.
+    char temp_base[MAX_PATH] = {};
+    const DWORD temp_len = GetTempPathA(MAX_PATH, temp_base);
+    std::string sandbox;
+    if (temp_len > 0 && temp_len < MAX_PATH) {
+        sandbox = std::string(temp_base) + "LightSuite-lltest-" + std::to_string(GetCurrentProcessId());
+        SetEnvironmentVariableA("LOCALAPPDATA", sandbox.c_str());
+    }
     const std::string key = "lltest";
     const std::string state_path = local_app_data() + "\\LightSuite\\link\\state\\" + key + ".state";
     const std::string cmd_dir = local_app_data() + "\\LightSuite\\link\\cmd\\" + key;
@@ -77,9 +112,8 @@ int main()
 
     LightLinkState rd;
     check(lightlink_read_state(key.c_str(), &rd) == 1, "read state");
-    check(std::strcmp(lightlink_get_value(&rd, "preset"), "Rock & Roll") == 0, "string value round-trips");
-    check(std::strcmp(lightlink_get_value(&rd, "multiline"), "first second  third") == 0,
-          "newlines are sanitized to spaces");
+    CHECK_STR(lightlink_get_value(&rd, "preset"), "Rock & Roll", "string value round-trips");
+    CHECK_STR(lightlink_get_value(&rd, "multiline"), "first second  third", "newlines are sanitized to spaces");
     check(lightlink_get_int(&rd, "count", -1) == 43, "int value replaces previous value");
     check(lightlink_get_bool(&rd, "flag", 0) == 1, "bool value parses");
     check(lightlink_get_bool(&rd, "missing", 1) == 1, "bool fallback");
@@ -119,6 +153,8 @@ int main()
     }
     RemoveDirectoryA(cmd_dir.c_str());
     RemoveDirectoryA((local_app_data() + "\\LightSuite\\link\\cmd").c_str());
+    if (!sandbox.empty())
+        remove_tree_a(sandbox);
 
     if (g_fail == 0) {
         std::printf("LIGHTLINK_TEST_OK %d checks\n", g_pass);
