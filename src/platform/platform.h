@@ -84,15 +84,26 @@ bool launch_app(const core::AppInfo& app, const InstalledInfo& info);
 //   2 = legacy --minimized/--tray (hidden in the tray, LightLink live)
 //   0 = none (starting it would open a window)
 int app_background_caps(const core::AppInfo& app, const InstalledInfo& info);
-// Starts the app hidden in the background. prefer_silent=true picks --silent
-// when supported (else --minimized); false picks --minimized when supported
-// (else --silent). If the app is already running (background or visible) this
-// is a no-op success: never spawns a second process. False when caps are 0.
-bool launch_app_background(const core::AppInfo& app, const InstalledInfo& info, bool prefer_silent);
+// Starts the app in the tray in the background (--minimized/--tray when
+// supported, else --silent). If the app is already running (background or
+// visible) this is a no-op success: never spawns a second process. False
+// when caps are 0.
+bool launch_app_background(const core::AppInfo& app, const InstalledInfo& info);
 // True when the app has a visible main window (open or minimized to taskbar).
 bool app_window_visible(const core::AppInfo& app);
 // Minimizes the app's visible main window. False when there is none.
 bool app_minimize_window(const core::AppInfo& app);
+// True when the app's main window is minimized and visible (a taskbar
+// button is present; a hidden iconic window has none).
+bool app_window_iconic(const core::AppInfo& app);
+// Minimizes the app's main window in place (visible or tray-hidden, never
+// activated/shown in front): lands it as a taskbar button. False when there
+// is no main window.
+bool app_iconify_window(const core::AppInfo& app);
+// Hides the app's main window (visible or iconic) back into the tray without
+// closing the app. False when there is no main window or it stays visible
+// (e.g. an elevated instance the caller cannot drive).
+bool app_hide_window(const core::AppInfo& app);
 // Asks the running app to surface (LightLink show_window + foreground grant).
 void app_request_show(const core::AppInfo& app);
 // Closes the app's main window (WM_CLOSE; apps normally hide to tray). False

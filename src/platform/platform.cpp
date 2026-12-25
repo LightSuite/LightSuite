@@ -922,6 +922,39 @@ bool app_minimize_window(const core::AppInfo& app) {
     return true;
 }
 
+bool app_window_iconic(const core::AppInfo& app) {
+    HWND hwnd = find_app_main_window(app);
+    // A taskbar button needs minimized AND visible: SW_MINIMIZE on a hidden
+    // window sets the iconic flag but leaves it hidden (no taskbar button).
+    return hwnd && IsIconic(hwnd) && IsWindowVisible(hwnd);
+}
+
+bool app_iconify_window(const core::AppInfo& app) {
+    HWND hwnd = find_app_main_window(app);
+    if (!hwnd)
+        return false;
+    if (IsIconic(hwnd) && IsWindowVisible(hwnd))
+        return true;
+    if (IsWindowVisible(hwnd)) {
+        // Visible window: minimize in place, activation untouched.
+        ShowWindow(hwnd, SW_MINIMIZE);
+    } else {
+        // Tray-hidden window: SW_MINIMIZE would only set the iconic flag
+        // while staying hidden; SW_SHOWMINNOACTIVE surfaces a taskbar
+        // button without activating or showing the window in front.
+        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    }
+    return true;
+}
+
+bool app_hide_window(const core::AppInfo& app) {
+    HWND hwnd = find_app_main_window(app);
+    if (!hwnd)
+        return false;
+    ShowWindow(hwnd, SW_HIDE);
+    return !IsWindowVisible(hwnd);
+}
+
 void app_request_show(const core::AppInfo& app) {
     if (!app.key)
         return;
@@ -1019,7 +1052,7 @@ int app_background_caps(const core::AppInfo& app, const InstalledInfo& info) {
     return caps;
 }
 
-bool launch_app_background(const core::AppInfo& app, const InstalledInfo& info, bool prefer_silent) {
+bool launch_app_background(const core::AppInfo& app, const InstalledInfo& info) {
     // Anti-collision rule: a running instance (background or visible) is left
     // untouched; the single-instance mutex in each app is the backstop.
     if (app_instance_running(app))
@@ -1034,9 +1067,12 @@ bool launch_app_background(const core::AppInfo& app, const InstalledInfo& info, 
     std::wstring dir = info.install_dir.empty() ? parent_path(exe) : info.install_dir;
     if (!dir_exists(dir)) dir = parent_path(exe);
 
-    // Never pass an unsupported switch: the app would ignore it and open its
-    // window. Prefer the requested style, fall back to the other supported one.
-    const bool use_silent = (caps & 1) && (prefer_silent || !(caps & 2));
+    // Tray first: --minimized/--tray lands the app in the system tray (the
+    // Silent-mode background style, and the starting point the Minimized
+    // sweep turns into a taskbar button). --silent (fully invisible) is the
+    // fallback for exes without a tray switch. Never pass an unsupported
+    // switch: the app would ignore it and open its window.
+    const bool use_silent = !(caps & 2) && (caps & 1);
     SHELLEXECUTEINFOW sei;
     ZeroMemory(&sei, sizeof(sei));
     sei.cbSize = sizeof(sei);
