@@ -74,13 +74,22 @@ struct Settings {
     bool start_with_windows = false;
     bool check_updates_on_start = true;
     // How the suite starts installed apps on its own:
-    //   Silent    - hidden with --silent (fallback --minimized when the exe
-    //               cannot do silent), no window/tray icons
-    //   Minimized - hidden in the tray with --minimized/--tray
+    //   Silent    - in the system tray only (launched --minimized/--tray,
+    //               fallback --silent when the exe cannot do tray)
+    //   Minimized - in the system tray plus a taskbar button (window
+    //               minimized to the taskbar, never shown in front)
     //   Off       - launcher only; nothing starts until the user clicks Open
     // Default is Off: the suite starts no apps by itself.
     StartMode start_mode = StartMode::Off;
+    // Per-app start-mode override indexed by AppId (same StartMode values);
+    // -1 follows the global start_mode. Set from the app page, e.g. to keep
+    // one app (LightMusic) off while the rest follow the global mode.
+    int app_start_mode[static_cast<size_t>(AppId::Count)] = { -1, -1, -1, -1, -1 };
 };
+
+// The mode that actually applies to an app: its per-app override when set,
+// otherwise the global start_mode.
+StartMode effective_start_mode(const Settings& settings, AppId id);
 
 Settings parse_settings(const std::string& text);
 std::string serialize_settings(const Settings& settings);

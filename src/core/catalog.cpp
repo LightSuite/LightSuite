@@ -369,17 +369,31 @@ Settings parse_settings(const std::string& text) {
         const std::string value = trim_a(line.substr(eq + 1));
 
         bool parsed = false;
+        auto parse_mode = [](const std::string& v, StartMode& mode) -> bool {
+            if (v == "silent") { mode = StartMode::Silent; return true; }
+            if (v == "minimized") { mode = StartMode::Minimized; return true; }
+            if (v == "off" || v == "none") { mode = StartMode::Off; return true; }
+            return false;
+        };
+        auto parse_app_mode = [&](const char* prefix, AppId id) -> bool {
+            if (key != prefix) return false;
+            StartMode mode;
+            if (parse_mode(value, mode))
+                settings.app_start_mode[static_cast<size_t>(id)] = static_cast<int>(mode);
+            return true;
+        };
         if (key == "start_with_windows") {
             if (parse_bool_text(value, parsed)) settings.start_with_windows = parsed;
         } else if (key == "check_updates_on_start") {
             if (parse_bool_text(value, parsed)) settings.check_updates_on_start = parsed;
         } else if (key == "start_mode") {
-            if (value == "silent")
-                settings.start_mode = StartMode::Silent;
-            else if (value == "minimized")
-                settings.start_mode = StartMode::Minimized;
-            else if (value == "off" || value == "none")
-                settings.start_mode = StartMode::Off;
+            parse_mode(value, settings.start_mode);
+        } else if (parse_app_mode("start_apm", AppId::Apm) ||
+                   parse_app_mode("start_apo", AppId::Apo) ||
+                   parse_app_mode("start_monitor", AppId::Monitor) ||
+                   parse_app_mode("start_music", AppId::Music) ||
+                   parse_app_mode("start_cleaner", AppId::Cleaner)) {
+            // Per-app override key handled above.
         } else if (key == "silent_background") {
             // Legacy boolean written by earlier builds: 0 = launcher only.
             if (parse_bool_text(value, parsed))
@@ -403,7 +417,28 @@ std::string serialize_settings(const Settings& settings) {
            : settings.start_mode == StartMode::Off     ? "off"
                                                        : "silent";
     out += "\n";
+    // Per-app overrides only when set (-1 follows the global mode).
+    static const char* const kModeWords[] = { "silent", "minimized", "off" };
+    for (int i = 0; i < static_cast<int>(AppId::Count); ++i) {
+        const int override = settings.app_start_mode[static_cast<size_t>(i)];
+        if (override < 0 || override > 2)
+            continue;
+        const AppInfo& info = app_info(static_cast<AppId>(i));
+        out += "start_";
+        for (const wchar_t* p = info.key; p && *p; ++p)
+            out += static_cast<char>(*p);
+        out += "=";
+        out += kModeWords[override];
+        out += "\n";
+    }
     return out;
+}
+
+StartMode effective_start_mode(const Settings& settings, AppId id) {
+    const int override = settings.app_start_mode[static_cast<size_t>(id)];
+    if (override >= 0 && override <= 2)
+        return static_cast<StartMode>(override);
+    return settings.start_mode;
 }
 
 bool binary_has_switch(const std::string& bytes, const char* flag) {

@@ -78,6 +78,7 @@ private:
         ToggleStartup,
         ToggleStartupChecks,
         SetStartMode,
+        SetAppStartMode,
         OpenDataFolder,
         OpenGithub,
         PanelOpenMain,
@@ -242,6 +243,9 @@ private:
     void activate_app_primary(int app);
     void toggle_setting(bool startup);
     void set_start_mode(core::StartMode mode);
+    void set_app_start_mode(int app, int override_mode);
+    void apply_mode_conversion(int app);
+    void finish_mode_change();
     void start_install_queue(std::vector<int> queue, bool updating);
     void start_next_queued();
     void start_install_job(int app, bool updating);
@@ -339,8 +343,8 @@ private:
     std::array<AppState, kAppCount> apps_{};
     std::array<bool, kAppCount> auto_silent_tried_{};  // background auto-start attempted this not-running spell
     std::array<int, kAppCount> background_caps_{};     // installed exe background switch caps (1 silent, 2 minimized)
-    std::array<bool, kAppCount> silent_running_{};     // running instance was started/left in --silent mode
-    std::array<int, kAppCount> minimize_phase_{};      // splash: 1 wait running, 2 minimize once visible
+    std::array<bool, kAppCount> silent_running_{};     // running in the Silent-mode background style (tray or invisible)
+    std::array<int, kAppCount> minimize_phase_{};      // splash: 1 minimize in place once visible (never shows the window)
     std::array<bool, kAppCount> startup_wait_{};       // splash still waiting for this app
     std::array<bool, kAppCount> splash_apps_{};        // apps listed by the splash progress row
     core::Settings settings_;

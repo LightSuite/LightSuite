@@ -346,18 +346,19 @@ bool MainWindow::create(bool start_minimized)
     // Install cards; older builds without --silent are left closed rather than
     // opened visibly.
     bool wait_for_apps = false;
-    if (settings_.start_mode != core::StartMode::Off) {
-        const bool minimized_mode = settings_.start_mode == core::StartMode::Minimized;
-        for (int i = 0; i < kAppCount; ++i) {
-            const AppState& a = apps_[i];
-            if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
-                continue;
-            if (minimized_mode || !a.installed.running) {
-                startup_wait_[static_cast<size_t>(i)] = true;
-                if (minimized_mode)
-                    minimize_phase_[static_cast<size_t>(i)] = 1;
-                wait_for_apps = true;
-            }
+    for (int i = 0; i < kAppCount; ++i) {
+        const core::StartMode mode = core::effective_start_mode(settings_, static_cast<core::AppId>(i));
+        if (mode == core::StartMode::Off)
+            continue;
+        const AppState& a = apps_[i];
+        if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
+            continue;
+        const bool minimized_mode = mode == core::StartMode::Minimized;
+        if (minimized_mode || !a.installed.running) {
+            startup_wait_[static_cast<size_t>(i)] = true;
+            if (minimized_mode)
+                minimize_phase_[static_cast<size_t>(i)] = 1;
+            wait_for_apps = true;
         }
     }
     poll_links(); // launches the pending silent apps and reads existing state
@@ -573,28 +574,36 @@ void MainWindow::poll_links()
     }
     // Start mode (default Off): installed apps that can start hidden are
     // raised once per not-running spell, so the live controls work without
-    // opening their windows. Silent prefers --silent (else legacy
-    // --minimized), Minimized prefers --minimized/--tray (else --silent), Off
-    // is launcher-only. Open later shows the same process — never a second copy.
+    // opening their windows. Both background modes launch to the tray
+    // (--minimized/--tray, else --silent); Minimized then iconifies the
+    // window into a taskbar button (startup sweep), Silent leaves it
+    // tray-only. Off is launcher-only. Open later shows the same process —
+    // never a second copy.
     for (int i = 0; i < kAppCount; ++i) {
         AppState& a = apps_[i];
         if (a.installed.running) {
             auto_silent_tried_[static_cast<size_t>(i)] = false;
             continue;
         }
-        if (settings_.start_mode == core::StartMode::Off)
+        const core::StartMode mode = core::effective_start_mode(settings_, static_cast<core::AppId>(i));
+        if (mode == core::StartMode::Off)
             continue;
         if (auto_silent_tried_[static_cast<size_t>(i)] || busy() || checking_)
             continue;
         if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
             continue;
         auto_silent_tried_[static_cast<size_t>(i)] = true;
-        const bool prefer_silent = settings_.start_mode == core::StartMode::Silent;
         const int caps = background_caps_[static_cast<size_t>(i)];
-        const bool uses_silent = (caps & 1) && (prefer_silent || !(caps & 2));
-        if (platform::launch_app_background(core::app_info(static_cast<core::AppId>(i)), a.installed,
-                                            prefer_silent))
-            silent_running_[static_cast<size_t>(i)] = uses_silent;
+        const bool tray_launch = (caps & 2) != 0;
+        const bool silent_launch = !tray_launch && (caps & 1) != 0;
+        if (platform::launch_app_background(core::app_info(static_cast<core::AppId>(i)), a.installed)) {
+            // silent_running_ means "already in the Silent-mode background
+            // style": a fully invisible launch in any mode, or a tray launch
+            // while Silent is selected (Minimized iconifies tray apps into
+            // taskbar buttons instead).
+            silent_running_[static_cast<size_t>(i)] =
+                silent_launch || (mode == core::StartMode::Silent && tray_launch);
+        }
     }
     // Inline reset confirmations mirror the app panels: they cancel by
     // themselves when the underlying action is no longer available.
@@ -1456,48 +1465,83 @@ void MainWindow::set_start_mode(core::StartMode mode)
     settings_.start_mode = mode;
     platform::save_settings(settings_);
     // Re-arm the auto-start and convert apps already running from a previous
-    // mode, with the same loading splash as a startup sweep.
+    // mode, with the same loading splash as a startup sweep. Apps with a
+    // per-app override convert to their override, not to this global mode.
     auto_silent_tried_.fill(false);
     startup_wait_.fill(false);
     minimize_phase_.fill(0);
-    for (int i = 0; i < kAppCount; ++i) {
-        AppState& a = apps_[i];
-        if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
-            continue;
-        if (mode == core::StartMode::Silent) {
-            // Running apps that are not silent (tray/visible) are restarted
-            // into their invisible --silent mode.
-            if (a.installed.running && !silent_running_[static_cast<size_t>(i)]) {
-                if (platform::terminate_app(core::app_info(static_cast<core::AppId>(i)))) {
-                    a.installed.running = false;
-                    a.window_visible = false;
-                    a.link.linked = false;
-                    lightlink_state_clear(&a.link.state);
-                    silent_running_[static_cast<size_t>(i)] = false;
-                }
+    for (int i = 0; i < kAppCount; ++i)
+        apply_mode_conversion(i);
+    finish_mode_change();
+}
+
+void MainWindow::set_app_start_mode(int app, int override_mode)
+{
+    if (app < 0 || app >= kAppCount)
+        return;
+    if (settings_.app_start_mode[static_cast<size_t>(app)] == override_mode)
+        return;
+    settings_.app_start_mode[static_cast<size_t>(app)] = override_mode;
+    platform::save_settings(settings_);
+    auto_silent_tried_[static_cast<size_t>(app)] = false;
+    startup_wait_[static_cast<size_t>(app)] = false;
+    minimize_phase_[static_cast<size_t>(app)] = 0;
+    apply_mode_conversion(app);
+    finish_mode_change();
+}
+
+void MainWindow::apply_mode_conversion(int i)
+{
+    AppState& a = apps_[static_cast<size_t>(i)];
+    if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
+        return;
+    const core::StartMode mode = core::effective_start_mode(settings_, static_cast<core::AppId>(i));
+    if (mode == core::StartMode::Silent) {
+        // Tray only, no taskbar: hide visible/iconic windows back into
+        // the tray in place — no restart. Terminate + relaunch is only
+        // the fallback when the window cannot be driven from here (e.g.
+        // an elevated instance) and the exe supports a background
+        // switch. Already tray-hidden/invisible apps are left untouched.
+        if (a.installed.running && a.window_visible) {
+            if (platform::app_hide_window(core::app_info(static_cast<core::AppId>(i)))) {
+                silent_running_[static_cast<size_t>(i)] = true;
+            } else if (background_caps_[static_cast<size_t>(i)] != 0 &&
+                       platform::terminate_app(core::app_info(static_cast<core::AppId>(i)))) {
+                a.installed.running = false;
+                a.window_visible = false;
+                a.link.linked = false;
+                lightlink_state_clear(&a.link.state);
+                silent_running_[static_cast<size_t>(i)] = false;
             }
-            if (!a.installed.running)
-                startup_wait_[static_cast<size_t>(i)] = true;
-        } else if (mode == core::StartMode::Minimized) {
-            // Every installed app ends up running minimized (tray + minimized
-            // taskbar window), including apps that were silent until now.
-            startup_wait_[static_cast<size_t>(i)] = true;
-            minimize_phase_[static_cast<size_t>(i)] = 1;
         }
+        if (!a.installed.running)
+            startup_wait_[static_cast<size_t>(i)] = true;
+    } else if (mode == core::StartMode::Minimized) {
+        // Tray plus a taskbar button: the sweep iconifies every app in
+        // place (visible windows minimize, tray windows surface only a
+        // taskbar button) and closed apps are launched to the tray by
+        // poll_links, then iconified the same way. Nothing is shown in
+        // front and nothing is restarted.
+        startup_wait_[static_cast<size_t>(i)] = true;
+        minimize_phase_[static_cast<size_t>(i)] = 1;
     }
-    if (mode != core::StartMode::Off) {
-        poll_links(); // launches closed apps (silent or minimized)
-        bool any_wait = false;
-        for (int i = 0; i < kAppCount; ++i)
-            any_wait = any_wait || startup_wait_[static_cast<size_t>(i)];
-        const bool main_open = !start_minimized_ && hwnd_ && IsWindowVisible(hwnd_);
-        if (any_wait && main_open)
-            show_startup_splash();
-        else
-            startup_wait_.fill(false);
-    }
+    // Off: leave the app exactly as it is.
+}
+
+void MainWindow::finish_mode_change()
+{
+    poll_links(); // launches closed apps per their effective mode
+    bool any_wait = false;
+    for (int i = 0; i < kAppCount; ++i)
+        any_wait = any_wait || startup_wait_[static_cast<size_t>(i)];
+    const bool main_open = !start_minimized_ && hwnd_ && IsWindowVisible(hwnd_);
+    if (any_wait && main_open)
+        show_startup_splash();
+    else
+        startup_wait_.fill(false);
     rebuild_hot();
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
     if (quick_visible_ && quick_hwnd_)
         InvalidateRect(quick_hwnd_, nullptr, FALSE);
 }
@@ -1642,6 +1686,13 @@ void MainWindow::activate(const Hot& hot)
     case Action::SetStartMode:
         set_start_mode(static_cast<core::StartMode>(std::max(0, std::min(2, hot.arg))));
         break;
+    case Action::SetAppStartMode: {
+        // arg encodes app * 4 + choice (0=Auto, 1=Silent, 2=Minimized, 3=Off).
+        const int app = hot.arg / 4;
+        const int choice = hot.arg % 4;
+        set_app_start_mode(app, choice == 0 ? -1 : choice - 1);
+        break;
+    }
     case Action::OpenDataFolder:
         platform::shell_open(platform::suite_data_dir());
         break;
@@ -2000,32 +2051,47 @@ void MainWindow::rebuild_hot()
             y += 72;
         }
     } else if (page_ == Page::Settings) {
+        // Layout mirrors paint_settings: compact 56 px rows at pitch 64
+        // starting y=92, per-app start-mode card at y=284, then Data
+        // folder (464) and GitHub (528) rows.
         static const Action kToggleActions[2] = { Action::ToggleStartup, Action::ToggleStartupChecks };
         for (int i = 0; i < 2; ++i) {
-            const int y = 100 + i * 72;
-            add_hot(kContentX, y, kContentX + kContentW, y + 64, kToggleActions[i], 0);
+            const int y = 92 + i * 64;
+            add_hot(kContentX, y, kContentX + kContentW, y + 56, kToggleActions[i], 0);
         }
         {
             // Start mode segmented control: Silent | Minimized | Off
-            const int y = 100 + 2 * 72;
+            const int y = 92 + 2 * 64;
             const int seg_w = 78, seg_gap = 4;
             const int group_l = kContentX + kContentW - 16 - (3 * seg_w + 2 * seg_gap);
             for (int i = 0; i < 3; ++i) {
                 const int l = group_l + i * (seg_w + seg_gap);
-                add_hot(l, y + 18, l + seg_w, y + 46, Action::SetStartMode, i);
+                add_hot(l, y + 14, l + seg_w, y + 42, Action::SetStartMode, i);
+            }
+        }
+        {
+            // Per-app start-mode card: Auto | Silent | Minimized | Off per app.
+            const int seg_w = 56, seg_gap = 3;
+            const int group_l = kContentX + kContentW - 16 - (4 * seg_w + 3 * seg_gap);
+            for (int app = 0; app < kAppCount; ++app) {
+                const int ry = 290 + app * 32;
+                for (int choice = 0; choice < 4; ++choice) {
+                    const int l = group_l + choice * (seg_w + seg_gap);
+                    add_hot(l, ry + 5, l + seg_w, ry + 27, Action::SetAppStartMode, app * 4 + choice);
+                }
             }
         }
         {
             const std::wstring label = L"Open folder";
             const int bw = std::max(76, text_w(fonts_.button, label) + 34);
             const int bl = kContentX + kContentW - 16 - bw;
-            add_hot(bl, 100 + 3 * 72 + 17, bl + bw, 100 + 3 * 72 + 47, Action::OpenDataFolder, 0);
+            add_hot(bl, 464 + 13, bl + bw, 464 + 43, Action::OpenDataFolder, 0);
         }
         {
             const std::wstring label = L"Open";
             const int bw = std::max(72, text_w(fonts_.button, label) + 34);
             const int bl = kContentX + kContentW - 16 - bw;
-            add_hot(bl, 100 + 4 * 72 + 17, bl + bw, 100 + 4 * 72 + 47, Action::OpenGithub, 0);
+            add_hot(bl, 528 + 13, bl + bw, 528 + 43, Action::OpenGithub, 0);
         }
     }
 
@@ -2770,13 +2836,13 @@ void MainWindow::paint_settings(Canvas& c)
         c.fill_circle(S(x + (on ? 30 : 12)), S(y + 12), S(8), RGB(255, 255, 255));
     };
 
-    int y = 100;
+    int y = 92;
     for (int i = 0; i < 5; ++i) {
         const bool toggle_row = i < 2;
         const bool mode_row = i == 2;
         const Action row_action = i == 0 ? Action::ToggleStartup : Action::ToggleStartupChecks;
         const bool hover = toggle_row && hover_ == Key{ row_action, 0 };
-        pill(c, cx, y, cx + cw, y + 64, 12, hover ? style_hover_card(theme_) : theme_.card,
+        pill(c, cx, y, cx + cw, y + 56, 12, hover ? style_hover_card(theme_) : theme_.card,
              hover ? blend_color(theme_.border, theme_.accent, 0.3) : theme_.border);
 
         const wchar_t* glyph = i == 0 ? kGlyphStartup
@@ -2784,7 +2850,7 @@ void MainWindow::paint_settings(Canvas& c)
                               : i == 2 ? kGlyphApp
                               : i == 3 ? kGlyphFolder
                                        : kGlyphLink;
-        draw_glyph_tile(c, cx + 16, y + 15, glyph);
+        draw_glyph_tile(c, cx + 16, y + 11, glyph);
 
         std::wstring title, line;
         if (i == 0) {
@@ -2795,8 +2861,8 @@ void MainWindow::paint_settings(Canvas& c)
             line = L"Look for new app releases when LightSuite opens.";
         } else if (i == 2) {
             title = L"Start installed apps";
-            line = L"Silent: no window or tray icons. Minimized: hidden in the tray. "
-                   L"Off: LightSuite is only a launcher.";
+            line = L"Apps set to Auto below follow this. Silent: tray only. "
+                   L"Minimized: tray + taskbar.";
         } else if (i == 3) {
             title = L"Data folder";
             line = platform::suite_data_dir();
@@ -2804,7 +2870,7 @@ void MainWindow::paint_settings(Canvas& c)
             title = L"LightSuite on GitHub";
             line = L"github.com/LightSuite";
         }
-        txt(c, fonts_.card_title, title, cx + 64, y + 12, cx + cw - 24, y + 29, DT_LEFT | DT_END_ELLIPSIS,
+        txt(c, fonts_.card_title, title, cx + 64, y + 9, cx + cw - 24, y + 26, DT_LEFT | DT_END_ELLIPSIS,
             theme_.text);
 
         if (mode_row) {
@@ -2819,29 +2885,61 @@ void MainWindow::paint_settings(Canvas& c)
                 const bool active = s == current;
                 const bool seg_hover = !active && hover_ == Key{ Action::SetStartMode, s };
                 if (active)
-                    pill(c, l, y + 18, l + seg_w, y + 46, 8, theme_.accent, kNoEdge);
+                    pill(c, l, y + 14, l + seg_w, y + 42, 8, theme_.accent, kNoEdge);
                 else
-                    pill(c, l, y + 18, l + seg_w, y + 46, 8,
+                    pill(c, l, y + 14, l + seg_w, y + 42, 8,
                          seg_hover ? style_hover_fill(theme_) : theme_.control, theme_.border);
-                txt(c, fonts_.small_strong, kModes[s], l, y + 18, l + seg_w, y + 46, DT_CENTER,
+                txt(c, fonts_.small_strong, kModes[s], l, y + 14, l + seg_w, y + 42, DT_CENTER,
                     active ? theme_.on_accent : theme_.text2);
             }
-            txt(c, fonts_.small, line, cx + 64, y + 33, group_l - 12, y + 49, DT_LEFT | DT_END_ELLIPSIS,
+            txt(c, fonts_.small, line, cx + 64, y + 29, group_l - 12, y + 45, DT_LEFT | DT_END_ELLIPSIS,
                 theme_.text2);
         } else if (toggle_row) {
             const bool on = i == 0 ? settings_.start_with_windows : settings_.check_updates_on_start;
-            draw_switch(cx + cw - 16 - 42, y + 20, on);
-            txt(c, fonts_.small, line, cx + 64, y + 33, cx + cw - 16 - 54, y + 49, DT_LEFT | DT_END_ELLIPSIS,
+            draw_switch(cx + cw - 16 - 42, y + 16, on);
+            txt(c, fonts_.small, line, cx + 64, y + 29, cx + cw - 16 - 54, y + 45, DT_LEFT | DT_END_ELLIPSIS,
                 theme_.text2);
         } else {
             const std::wstring label = i == 3 ? L"Open folder" : L"Open";
             const int bw = std::max(76, text_w(fonts_.button, label) + 34);
             const int bl = cx + cw - 16 - bw;
             const Action action = i == 3 ? Action::OpenDataFolder : Action::OpenGithub;
-            txt(c, fonts_.small, line, cx + 64, y + 33, bl - 12, y + 49, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
-            draw_button(c, bl, y + 17, bw, 30, label, ButtonStyle::Secondary, Key{ action, 0 }, false);
+            txt(c, fonts_.small, line, cx + 64, y + 29, bl - 12, y + 45, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+            draw_button(c, bl, y + 13, bw, 30, label, ButtonStyle::Secondary, Key{ action, 0 }, false);
         }
-        y += 64 + 8;
+        if (mode_row) {
+            // Per-app start-mode card (Auto | Silent | Minimized | Off): the
+            // override each app follows instead of the global mode above.
+            const int card_y = y + 64;
+            pill(c, cx, card_y, cx + cw, card_y + 172, 12, theme_.card, theme_.border);
+            static const wchar_t* const kAppModes[4] = { L"Auto", L"Silent", L"Minimized", L"Off" };
+            const int seg_w = 56, seg_gap = 3;
+            const int group_l = cx + cw - 16 - (4 * seg_w + 3 * seg_gap);
+            for (int app = 0; app < kAppCount; ++app) {
+                const int ry = card_y + 6 + app * 32;
+                const core::AppInfo& info = core::app_at(app);
+                icons_.draw(c, AppIcons::app_resource(app), S(cx + 16), S(ry + 6), S(20),
+                            apps_[static_cast<size_t>(app)].installed.installed);
+                txt(c, fonts_.small_strong, info.name, cx + 44, ry + 5, group_l - 12, ry + 27, DT_LEFT,
+                    theme_.text);
+                const int current = settings_.app_start_mode[static_cast<size_t>(app)] + 1;
+                for (int choice = 0; choice < 4; ++choice) {
+                    const int l = group_l + choice * (seg_w + seg_gap);
+                    const bool active = choice == current;
+                    const bool seg_hover =
+                        !active && hover_ == Key{ Action::SetAppStartMode, app * 4 + choice };
+                    if (active)
+                        pill(c, l, ry + 5, l + seg_w, ry + 27, 6, theme_.accent, kNoEdge);
+                    else
+                        pill(c, l, ry + 5, l + seg_w, ry + 27, 6,
+                             seg_hover ? style_hover_fill(theme_) : theme_.control, theme_.border);
+                    txt(c, fonts_.small_strong, kAppModes[choice], l, ry + 5, l + seg_w, ry + 27, DT_CENTER,
+                        active ? theme_.on_accent : theme_.text2);
+                }
+            }
+            y = 464 - (56 + 8);
+        }
+        y += 56 + 8;
     }
 }
 
@@ -3407,32 +3505,24 @@ void MainWindow::poll_startup_wait()
         AppState& a = apps_[i];
         const core::AppInfo& info = core::app_at(i);
         if (minimize_phase_[static_cast<size_t>(i)] != 0) {
-            // Minimized mode sweep: once the app is up, surface it (tray icon
-            // restored by its own show_window unsilence) and minimize its main
-            // window so it lands minimized in the taskbar. Already visible
-            // windows are just minimized.
+            // Minimized mode sweep: land the app in tray + taskbar without
+            // ever showing its window in front. Iconify in place until the
+            // window is a taskbar button; if it cannot be iconified (no
+            // window yet, or an elevated instance we cannot drive) keep
+            // trying until the grace timeout, then leave it in the tray.
             if (elapsed > 4500) {
                 minimize_phase_[static_cast<size_t>(i)] = 0;
                 startup_wait_[static_cast<size_t>(i)] = false;
                 continue;
             }
-            if (minimize_phase_[static_cast<size_t>(i)] == 1) {
-                if (a.installed.running) {
-                    if (platform::app_window_visible(info)) {
-                        platform::app_minimize_window(info);
-                        minimize_phase_[static_cast<size_t>(i)] = 0;
-                        startup_wait_[static_cast<size_t>(i)] = false;
-                        silent_running_[static_cast<size_t>(i)] = false;
-                        continue;
-                    }
-                    platform::app_request_show(info);
-                    minimize_phase_[static_cast<size_t>(i)] = 2;
+            if (a.installed.running) {
+                if (platform::app_window_iconic(info)) {
+                    minimize_phase_[static_cast<size_t>(i)] = 0;
+                    startup_wait_[static_cast<size_t>(i)] = false;
+                    silent_running_[static_cast<size_t>(i)] = false;
+                    continue;
                 }
-            } else if (platform::app_minimize_window(info)) {
-                minimize_phase_[static_cast<size_t>(i)] = 0;
-                startup_wait_[static_cast<size_t>(i)] = false;
-                silent_running_[static_cast<size_t>(i)] = false;
-                continue;
+                platform::app_iconify_window(info);
             }
             any_pending = true;
             continue;

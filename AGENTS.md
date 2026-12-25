@@ -217,15 +217,18 @@ libraries. Links `winhttp`, `bcrypt`, `dwrite`, `gdiplus`, `version`, `dwmapi`.
 - All apps are optional; missing releases/network must leave installed apps
   fully usable with clear, non-blocking messages.
 - Start mode (`start_mode`, default `Off`): how the suite starts installed
-  apps so the live cards work without opening their windows. `Silent` prefers
-  `--silent` (invisible: no window/taskbar/tray, LightLink only); `Minimized`
-  prefers `--minimized`/`--tray` (hidden in the tray, LightLink live); `Off`
+  apps so the live cards work without opening their windows. `Silent` is
+  system-tray only (no taskbar button); `Minimized` is tray plus a taskbar
+  button (window minimized to the taskbar). Both launch with
+  `--minimized`/`--tray` when supported (tray, LightLink live), falling back
+  to `--silent` (invisible, LightLink only) for exes without a tray switch;
+  `Minimized` then iconifies the window into the taskbar in place. `Off`
   makes the suite a launcher only (nothing starts until the user clicks
   `Open`). Per-app capability is detected from the installed exe itself
   (`platform::app_background_caps` scanning the binary for the switch
   literals via `core::binary_has_switch`, never version numbers): caps bit 1
-  = `--silent`, bit 2 = `--minimized`/`--tray`. `launch_app_background` uses
-  the preferred mode and falls back to the other supported one; apps with no
+  = `--silent`, bit 2 = `--minimized`/`--tray`. `launch_app_background`
+  prefers the tray switch and falls back to `--silent`; apps with no
   background caps are left closed rather than opened visibly. At suite
   startup the background apps are launched before the window shows; if any
   were launched a small centered splash (`LightSuite.Splash`, 420x156: suite
@@ -244,14 +247,8 @@ libraries. Links `winhttp`, `bcrypt`, `dwrite`, `gdiplus`, `version`, `dwmapi`.
   state is decided by the UI mutex `Local\LightMonitor.UI`, not the process
   name alone — background launch and Open then start/show only the UI and
   never duplicate it. Changing the mode reacts immediately and reuses the
-  splash as visual feedback (`set_start_mode`): choosing `Silent` launches
-  closed apps with `--silent` and restarts non-silent running ones into silent
-  (terminate + relaunch, tracked by `silent_running_`); choosing `Minimized`
-  launches closed apps with `--minimized` and sweeps every installed app into
-  tray + minimized taskbar (wait until running, `app_request_show` LightLink
-  `show_window` when hidden, then `app_minimize_window` via SW_MINIMIZE; already
-  visible windows are just minimized); choosing `Off` leaves running apps
-  alone. The startup splash also runs for `Minimized` startup. Suite-driven
+  splash as visual feedback (`set_start_mode`): mode conversions happen in place without restarting apps — choosing `Silent` hides visible/iconic windows back into the tray (`app_hide_window`, tracked by `silent_running_`; terminate + relaunch only as fallback when a window cannot be driven from here, e.g. elevated), and choosing `Minimized` iconifies every app into tray + taskbar (`app_iconify_window` via the startup sweep: visible windows minimize in place, tray-hidden windows surface only a taskbar button). The sweep never asks an app to show itself and never activates a window, so mode changes never flash app windows on screen; hidden tray/invisible apps are left untouched. Choosing `Off` leaves running apps
+  alone. The startup splash also runs for `Minimized` startup. Settings carries a per-app start-mode card (`Auto | Silent | Minimized | Off` per app): an override (`start_<app>` keys in `settings.ini`, `Settings::app_start_mode` indexed by `AppId`, -1 = Auto) wins over the global mode everywhere the mode is consumed — startup sweep, `poll_links` auto-start and on-the-fly conversions — via `core::effective_start_mode` (e.g. LightMusic `Off` while everything else follows global `Silent`). Suite-driven
   installs pass `--no-launch` in `setup_args` so the setup never
   opens the app afterwards (manual setup installs keep their
   Finish-launches-app behavior); after a suite install the app comes up
