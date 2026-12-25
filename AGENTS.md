@@ -189,9 +189,10 @@ libraries. Links `winhttp`, `bcrypt`, `dwrite`, `gdiplus`, `version`, `dwmapi`.
 ## Invariants
 
 - Hub itself never requires admin: only the official setup/uninstaller runs
-  elevated via `runas` (one UAC prompt per action). LightMonitor has no setup
-  asset in its releases, so it installs per-user from the portable zip and the
-  hub owns its shortcuts/Run cleanup.
+  elevated via `runas` (one UAC prompt per action). `pick_install_asset`
+  prefers a setup exe and falls back to the portable win64 zip (per-user
+  `%LOCALAPPDATA%\Programs\<name>`, hub-owned shortcuts/Run cleanup); newer
+  LightMonitor releases ship both, so the setup path is used when present.
 - Verify downloads against the release `.sha256` sidecar; never run an asset
   when the checksum is missing or mismatched.
 - Never write another Light app's config or presets. The hub only reads install
@@ -263,6 +264,13 @@ libraries. Links `winhttp`, `bcrypt`, `dwrite`, `gdiplus`, `version`, `dwmapi`.
   weight/size/colour).
 - Single job at a time; navigation and cancel stay available while a job runs,
   mutating actions are disabled; quitting is refused until the job finishes.
+
+## Skills
+
+- `skills\lightsuite-engineering\SKILL.md` - architecture, LightLink, jobs, tray/quick panel, background modes, installer, context zoom, portability.
+- `skills\lightsuite-ui\SKILL.md` - layout system, text hierarchy, pages, replica panels, quick panel, splash, visual gate.
+- `skills\lightsuite-release\SKILL.md` - version bump, packaging, repo hygiene grep, tag/CI/release workflow.
+- `skills\lightsuite-qa\SKILL.md` - safe verification playbook (unit tests, LightLink temp sandbox, installer sandbox, release checks).
 
 ## Verification
 
