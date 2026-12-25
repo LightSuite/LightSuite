@@ -302,8 +302,13 @@ void MainWindow::apply_initial_layout()
 
 HWND MainWindow::create_quick_window()
 {
+    // Unowned on purpose (nullptr parent, like the splash below and the tray
+    // panels in LightAPM/LightMusic): an owned window is grouped with its
+    // owner in the z-order, so foregrounding the panel raised the main window
+    // above whatever covered it. Lifetime is handled explicitly: WM_CLOSE
+    // hides the panel and WM_DESTROY destroys it.
     HWND q = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kQuickClass, L"LightSuite", WS_POPUP, 0, 0, 10, 10,
-                             hwnd_, nullptr, instance_, this);
+                             nullptr, nullptr, instance_, this);
     return q;
 }
 
@@ -3020,6 +3025,11 @@ void MainWindow::hide_quick_panel()
     if (!quick_hwnd_)
         return;
     if (quick_visible_ || IsWindowVisible(quick_hwnd_)) {
+        // Mark hidden before releasing capture so the WM_CAPTURECHANGED it
+        // raises does not re-enter here.
+        quick_visible_ = false;
+        if (GetCapture() == quick_hwnd_)
+            ReleaseCapture();
         ShowWindow(quick_hwnd_, SW_HIDE);
         quick_hidden_tick_ = GetTickCount();
     }
@@ -3076,6 +3086,10 @@ void MainWindow::show_quick_panel()
     UpdateWindow(quick_hwnd_);
     force_foreground(quick_hwnd_);
     SetFocus(quick_hwnd_);
+    // Capture makes outside clicks land on the panel (dismissed in
+    // quick_proc) and its loss dismisses it too; WM_ACTIVATE alone did not
+    // reliably close the panel when another app was clicked.
+    SetCapture(quick_hwnd_);
 }
 
 void MainWindow::quick_rebuild_hot()
@@ -3216,7 +3230,26 @@ LRESULT MainWindow::quick_proc(UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_LBUTTONDOWN:
-        quick_on_lbutton_down(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN: {
+        // With capture held, clicks on other windows (or the tray) arrive
+        // here with client coords outside the panel: dismiss instead of
+        // activating. Inside clicks keep the normal press handling.
+        RECT rc{};
+        GetClientRect(quick_hwnd_, &rc);
+        const int x = GET_X_LPARAM(lp);
+        const int y = GET_Y_LPARAM(lp);
+        if (quick_visible_ && (x < 0 || y < 0 || x >= rc.right || y >= rc.bottom)) {
+            hide_quick_panel();
+            return 0;
+        }
+        if (msg == WM_LBUTTONDOWN)
+            quick_on_lbutton_down(x, y);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (quick_visible_)
+            hide_quick_panel();
         return 0;
     case WM_LBUTTONUP:
         quick_on_lbutton_up(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
