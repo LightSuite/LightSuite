@@ -277,18 +277,18 @@ private:
     void quick_on_mouse_move(int x, int y);
     void quick_on_lbutton_down(int x, int y);
     void quick_on_lbutton_up(int x, int y);
-    void paint_quick(HDC dc, int w, int h);
+    void paint_quick(HDC dc, int w, int h, const RECT* dirty = nullptr);
 
     // startup splash while silent background apps come online
     void show_startup_splash();
     void finish_startup_splash();
-    void paint_splash(HDC dc, int w, int h);
+    void paint_splash(HDC dc, int w, int h, const RECT* dirty = nullptr);
     void poll_startup_wait();
 
     // painting
     void rebuild_hot();
     void add_hot(int l, int t, int r, int b, Action action, int arg = 0);
-    void paint(HDC dc, int w, int h);
+    void paint(HDC dc, int w, int h, const RECT* dirty = nullptr);
     void paint_sidebar(Canvas& c);
     void paint_home(Canvas& c);
     void paint_app_page(Canvas& c);
@@ -319,6 +319,8 @@ private:
     std::wstring hero_primary_label(bool& enabled, bool& is_check) const;
     Key find_hot(int x, int y) const;
     Key find_quick_hot(int x, int y) const;
+    void invalidate_key_rect(const Key& key);
+    void invalidate_quick_key_rect(const Key& key);
 
     // members
     HINSTANCE instance_ = nullptr;
@@ -404,4 +406,11 @@ private:
 
     // quick panel
     bool quick_visible_ = false;
+
+    // render perf: skip link polls while dragging (poll_links slows the
+    // timer itself while hidden in the tray); app-page controls layout
+    // cached by rebuild_hot (paint must not recompute it every frame)
+    bool in_size_move_ = false;
+    CtrlLayout cached_controls_;
+    int cached_controls_app_ = -1;
 };

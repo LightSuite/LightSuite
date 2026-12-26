@@ -265,9 +265,12 @@ void Canvas::end(int x, int y)
         cleanup();
         return;
     }
+    // One flush before the final blit; pixel writes need no flush between
+    // Canvas calls (see fill_rect).
     GdiFlush();
     BitBlt(target_, x, y, w_, h_, dc_, 0, 0, SRCCOPY);
-    // Flush before the cached surface is reused by a later begin().
+    // Flush after the blit so the cached surface is fully consumed before
+    // a later begin() reuses it.
     GdiFlush();
     cleanup();
 }
@@ -428,6 +431,8 @@ void Canvas::blend_premul(int l, int t, int w, int h, const uint32_t* bgra_premu
     if (x1 <= x0 || y1 <= y0)
         return;
 
+    // Flush so prior GDI/DirectWrite output in the DIB is ordered before
+    // these pixel writes blend over it.
     GdiFlush();
     const int src_stride = src_stride_bytes / 4;
     for (int y = y0; y < y1; ++y) {

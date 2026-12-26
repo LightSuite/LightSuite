@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "core/catalog.h"
 
@@ -77,6 +78,16 @@ bool process_running(const std::wstring& exe_name);
 // hidden --service color helper after its UI closes, so its UI mutex
 // (Local\LightMonitor.UI) decides instead of the process name alone.
 bool app_instance_running(const core::AppInfo& app);
+// Runtime state for every catalog app from ONE Toolhelp snapshot (plus one
+// EnumWindows pass over the collected PIDs), so a poll tick costs a single
+// snapshot instead of two per app. `running` follows app_instance_running
+// (LightMonitor UI mutex included); `window_visible` is true when the app
+// has a visible main window (open or minimized to the taskbar).
+struct AppRuntimeState {
+    bool running = false;
+    bool window_visible = false;
+};
+std::vector<AppRuntimeState> apps_runtime_states();
 bool launch_app(const core::AppInfo& app, const InstalledInfo& info);
 // Background launch capability bits, detected from the installed exe itself
 // (switch literals embedded in the binary, never version numbers):

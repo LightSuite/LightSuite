@@ -1,6 +1,7 @@
 #include "main_window.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -79,6 +80,22 @@ std::string wide_to_utf8(const std::wstring& text)
     return out;
 }
 
+// Catalog keys are constants: convert wide -> UTF-8 once instead of on every
+// poll tick and command send.
+const std::string& app_key_utf8(int index)
+{
+    static const std::array<std::string, static_cast<size_t>(core::AppId::Count)> keys = [] {
+        std::array<std::string, static_cast<size_t>(core::AppId::Count)> out;
+        for (int i = 0; i < core::app_count(); ++i)
+            out[static_cast<size_t>(i)] = wide_to_utf8(core::app_at(i).key);
+        return out;
+    }();
+    static const std::string empty;
+    if (index < 0 || index >= core::app_count())
+        return empty;
+    return keys[static_cast<size_t>(index)];
+}
+
 std::wstring format_clock(int seconds)
 {
     if (seconds < 0)
@@ -121,14 +138,27 @@ std::wstring format_temp_deci(int deci)
 
 bool same_link_state(const LightLinkState& a, const LightLinkState& b)
 {
-    if (a.count != b.count)
-        return false;
-    for (int i = 0; i < a.count; ++i) {
-        if (std::strcmp(a.fields[i].key, b.fields[i].key) != 0 ||
-            std::strcmp(a.fields[i].value, b.fields[i].value) != 0)
+    // Reserved envelope fields change on every publish; comparing them would
+    // mark every republish (even with identical payload) as a change and
+    // repaint the whole window at poll rate.
+    auto reserved = [](const char* k) {
+        return std::strcmp(k, "updated") == 0 || std::strcmp(k, "version") == 0 ||
+               std::strcmp(k, "app") == 0 || std::strcmp(k, "pid") == 0;
+    };
+    int ia = 0, ib = 0;
+    for (;;) {
+        while (ia < a.count && reserved(a.fields[ia].key))
+            ++ia;
+        while (ib < b.count && reserved(b.fields[ib].key))
+            ++ib;
+        if (ia >= a.count || ib >= b.count)
+            return ia >= a.count && ib >= b.count;
+        if (std::strcmp(a.fields[ia].key, b.fields[ib].key) != 0 ||
+            std::strcmp(a.fields[ia].value, b.fields[ib].value) != 0)
             return false;
+        ++ia;
+        ++ib;
     }
-    return true;
 }
 
 constexpr COLORREF kNoEdge = 0xFFFFFFFFu;
@@ -371,6 +401,8 @@ bool MainWindow::create(bool start_minimized)
         else {
             ShowWindow(hwnd_, SW_SHOWNORMAL);
             force_foreground(hwnd_);
+            // poll_links above ran while hidden and armed the 1500 ms cadence.
+            SetTimer(hwnd_, 4, 250, nullptr);
             UpdateWindow(hwnd_);
         }
     }
@@ -409,6 +441,8 @@ void MainWindow::show_main(int page_code)
     else
         ShowWindow(hwnd_, SW_SHOW);
     force_foreground(hwnd_);
+    // Visible again: back to the full poll cadence right away.
+    SetTimer(hwnd_, 4, 250, nullptr);
     refresh_installed();
     rebuild_hot();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -535,23 +569,43 @@ void MainWindow::clear_notice()
 void MainWindow::poll_links()
 {
     bool changed = false;
+    int changed_mask = 0;
     const long long now = lightlink_now_ms();
+    // One process/window snapshot for the whole tick (was one Toolhelp
+    // snapshot per app for running plus another per app for its window).
+    const std::vector<platform::AppRuntimeState> runtime = platform::apps_runtime_states();
     for (int i = 0; i < kAppCount; ++i) {
-        const std::string key = wide_to_utf8(core::app_at(i).key);
         LightLinkState st;
-        bool ok = lightlink_read_state(key.c_str(), &st);
+        bool ok = lightlink_read_state(app_key_utf8(i).c_str(), &st);
         if (ok) {
             const long long updated = lightlink_get_int(&st, "updated", 0);
             if (updated <= 0 || now - updated > 4000 || now < updated - 5000)
                 ok = false;
         }
         AppState& a = apps_[i];
-        if (ok != a.link.linked)
+        if (ok != a.link.linked) {
             changed = true;
+            changed_mask |= (1 << i);
+        }
         if (ok) {
             if (!same_link_state(st, a.link.state)) {
                 a.link.state = st;
                 changed = true;
+                changed_mask |= (1 << i);
+            } else {
+                // Payload unchanged ("updated" is ignored by the compare):
+                // still refresh the stored timestamp so the cached state
+                // keeps carrying the publisher's freshness.
+                const char* updated = lightlink_get_value(&st, "updated");
+                if (updated) {
+                    for (int f = 0; f < a.link.state.count; ++f) {
+                        if (std::strcmp(a.link.state.fields[f].key, "updated") == 0) {
+                            std::snprintf(a.link.state.fields[f].value,
+                                          sizeof(a.link.state.fields[f].value), "%s", updated);
+                            break;
+                        }
+                    }
+                }
             }
             a.link.linked = true;
         } else {
@@ -559,15 +613,21 @@ void MainWindow::poll_links()
                 lightlink_state_clear(&a.link.state);
             a.link.linked = false;
         }
-        const bool running = a.link.linked ? true : platform::app_instance_running(core::app_at(i));
+        const bool snap_running = i < static_cast<int>(runtime.size()) &&
+                                  runtime[static_cast<size_t>(i)].running;
+        const bool snap_window_visible = i < static_cast<int>(runtime.size()) &&
+                                         runtime[static_cast<size_t>(i)].window_visible;
+        const bool running = a.link.linked || snap_running;
         if (running != a.installed.running) {
             a.installed.running = running;
             changed = true;
+            changed_mask |= (1 << i);
         }
-        const bool window_visible = running && platform::app_window_visible(core::app_at(i));
+        const bool window_visible = running && snap_window_visible;
         if (window_visible != a.window_visible) {
             a.window_visible = window_visible;
             changed = true;
+            changed_mask |= (1 << i);
         }
         if (!running || window_visible)
             silent_running_[static_cast<size_t>(i)] = false;
@@ -612,27 +672,41 @@ void MainWindow::poll_links()
     if (confirm_apm_reset_ && !link_bool(apm_idx, "session", false)) {
         confirm_apm_reset_ = false;
         changed = true;
+        changed_mask |= (1 << apm_idx);
     }
     if (confirm_mon_reset_ && link_int(mon_idx, "brightness", -1) < 0 &&
         link_int(mon_idx, "contrast", -1) < 0) {
         confirm_mon_reset_ = false;
         changed = true;
+        changed_mask |= (1 << mon_idx);
     }
     const int apo_idx = static_cast<int>(core::AppId::Apo);
     const int cln_idx = static_cast<int>(core::AppId::Cleaner);
     if (confirm_apo_discard_ && !link_bool(apo_idx, "dirty", false)) {
         confirm_apo_discard_ = false;
         changed = true;
+        changed_mask |= (1 << apo_idx);
     }
     if (confirm_cleaner_boost_ && link_bool(cln_idx, "busy", false)) {
         confirm_cleaner_boost_ = false;
         changed = true;
+        changed_mask |= (1 << cln_idx);
     }
+    // Poll at full rate only while something is on screen; hidden in the
+    // tray (no main window, no quick panel) the slower cadence is enough.
+    if (hwnd_)
+        SetTimer(hwnd_, 4, (!IsWindowVisible(hwnd_) && !quick_visible_) ? 1500 : 250, nullptr);
     if (!changed)
         return;
-    rebuild_hot();
-    if (hwnd_)
-        InvalidateRect(hwnd_, nullptr, FALSE);
+    // Repaint only when a changed app is actually on screen: Home shows all
+    // apps, an app page only its own, Settings shows no live app data.
+    const bool page_relevant = page_ == Page::Home ||
+                               (page_ == Page::App && (changed_mask & (1 << page_app_)) != 0);
+    if (page_relevant) {
+        rebuild_hot();
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+    }
     if (quick_visible_ && quick_hwnd_) {
         quick_rebuild_hot();
         InvalidateRect(quick_hwnd_, nullptr, FALSE);
@@ -643,8 +717,7 @@ void MainWindow::send_link_command(int app, const char* cmd)
 {
     if (app < 0 || app >= kAppCount)
         return;
-    const std::string key = wide_to_utf8(core::app_at(app).key);
-    if (!lightlink_send_command(key.c_str(), cmd, nullptr))
+    if (!lightlink_send_command(app_key_utf8(app).c_str(), cmd, nullptr))
         set_notice(L"Could not reach the app. Open the app and try again.", true);
 }
 
@@ -654,8 +727,7 @@ void MainWindow::send_link_command_int(int app, const char* cmd, int value)
         return;
     char buf[32];
     snprintf(buf, sizeof(buf), "%d", value);
-    const std::string key = wide_to_utf8(core::app_at(app).key);
-    if (!lightlink_send_command(key.c_str(), cmd, buf))
+    if (!lightlink_send_command(app_key_utf8(app).c_str(), cmd, buf))
         set_notice(L"Could not reach the app. Open the app and try again.", true);
 }
 
@@ -1731,6 +1803,8 @@ void MainWindow::activate(const Hot& hot)
     case Action::ApoDiscardYes:
         confirm_apo_discard_ = false;
         send_link_command(hot.arg, "discard_changes");
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
         break;
     case Action::ApoDiscardNo:
         confirm_apo_discard_ = false;
@@ -1762,6 +1836,8 @@ void MainWindow::activate(const Hot& hot)
     case Action::ApmResetYes:
         confirm_apm_reset_ = false;
         send_link_command(hot.arg, "end_session");
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
         break;
     case Action::ApmResetNo:
         confirm_apm_reset_ = false;
@@ -1777,6 +1853,8 @@ void MainWindow::activate(const Hot& hot)
         confirm_mon_reset_ = false;
         send_link_command_int(hot.arg, "brightness_set", 50);
         send_link_command_int(hot.arg, "contrast_set", 50);
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
         break;
     case Action::MonResetNo:
         confirm_mon_reset_ = false;
@@ -1814,6 +1892,8 @@ void MainWindow::activate(const Hot& hot)
     case Action::CleanerBoostYes:
         confirm_cleaner_boost_ = false;
         send_link_command(hot.arg, "boost");
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
         break;
     case Action::CleanerBoostNo:
         confirm_cleaner_boost_ = false;
@@ -1938,6 +2018,48 @@ MainWindow::Key MainWindow::find_hot(int x, int y) const
     return Key{};
 }
 
+void MainWindow::invalidate_key_rect(const Key& key)
+{
+    if (!key.valid() || !hwnd_)
+        return;
+    // A key can match several hots (e.g. OpenApp in the header and in the
+    // replica panel row): invalidate every match, not just the first.
+    bool found = false;
+    for (auto it = hots_.rbegin(); it != hots_.rend(); ++it) {
+        if (it->action == key.action && it->arg == key.arg) {
+            RECT pr{ S(it->r.left), S(it->r.top), S(it->r.right), S(it->r.bottom) };
+            if (it->action == Action::Slider) {
+                // The active thumb ring (radius 8 + 3, see paint_slider) is
+                // painted outside the hot rect; cover it on hover in/out.
+                pr.left -= S(7);
+                pr.right += S(7);
+                pr.top -= S(3);
+                pr.bottom += S(3);
+            }
+            InvalidateRect(hwnd_, &pr, FALSE);
+            found = true;
+        }
+    }
+    if (!found)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::invalidate_quick_key_rect(const Key& key)
+{
+    if (!key.valid() || !quick_hwnd_)
+        return;
+    bool found = false;
+    for (auto it = quick_hots_.rbegin(); it != quick_hots_.rend(); ++it) {
+        if (it->action == key.action && it->arg == key.arg) {
+            RECT pr{ S(it->r.left), S(it->r.top), S(it->r.right), S(it->r.bottom) };
+            InvalidateRect(quick_hwnd_, &pr, FALSE);
+            found = true;
+        }
+    }
+    if (!found)
+        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+}
+
 void MainWindow::rebuild_hot()
 {
     hots_.clear();
@@ -1981,6 +2103,8 @@ void MainWindow::rebuild_hot()
         const AppState& st = apps_[app];
         const AppLayout lay = compute_app_layout(app);
         const CtrlLayout cl = compute_controls(app);
+        cached_controls_ = cl;
+        cached_controls_app_ = app;
         if (cl.visible) {
             for (const auto& b : cl.btns) {
                 if (b.enabled)
@@ -2451,11 +2575,16 @@ void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
 
 // ----------------------------------------------------------------- painting --
 
-void MainWindow::paint(HDC dc, int w, int h)
+void MainWindow::paint(HDC dc, int w, int h, const RECT* dirty)
 {
-    rebuild_hot();
+    // No rebuild_hot() here: hots/layouts are rebuilt on state changes
+    // (nav, poll relevance gate, resize/DPI/theme), not per frame.
     Canvas c;
-    if (!c.begin(dc, w, h, theme_.bg, dpi_))
+    const int ox = dirty ? dirty->left : 0;
+    const int oy = dirty ? dirty->top : 0;
+    const int sw = dirty ? std::max(1, static_cast<int>(dirty->right - dirty->left)) : w;
+    const int sh = dirty ? std::max(1, static_cast<int>(dirty->bottom - dirty->top)) : h;
+    if (!c.begin(dc, sw, sh, theme_.bg, dpi_, ox, oy))
         return;
 
     // Sidebar background
@@ -2475,7 +2604,7 @@ void MainWindow::paint(HDC dc, int w, int h)
         break;
     }
     paint_strip(c);
-    c.end(0, 0);
+    c.end(ox, oy);
 }
 
 void MainWindow::paint_sidebar(Canvas& c)
@@ -2632,7 +2761,10 @@ void MainWindow::paint_app_page(Canvas& c)
     draw_button(c, header_bl, 20, header_bw, 38, header_label,
                 window_open ? ButtonStyle::Secondary : ButtonStyle::Primary, Key{ header_action, app },
                 !header_enabled);
-    const CtrlLayout cl = compute_controls(app);
+    // Reuse the layout rebuild_hot computed for this app (state changes
+    // always rebuild); fall back to computing when the cache is for another
+    // app (first paint after a page switch before any rebuild).
+    const CtrlLayout cl = cached_controls_app_ == app ? cached_controls_ : compute_controls(app);
     if (cl.visible) {
         // Live quick-panel state as a tag next to the page title (the panel
         // replica keeps its content aligned at the 12 px inset instead of
@@ -3177,6 +3309,10 @@ void MainWindow::show_quick_panel()
         SetWindowRgn(quick_hwnd_, rgn, TRUE);
     quick_rebuild_hot();
     quick_visible_ = true;
+    // Quick panel on screen: poll at full rate even if the main window is
+    // hidden in the tray (timer 4 belongs to the main window).
+    if (hwnd_)
+        SetTimer(hwnd_, 4, 250, nullptr);
     quick_hover_ = Key{};
     quick_pressed_ = Key{};
     quick_tracking_ = false;
@@ -3258,8 +3394,10 @@ void MainWindow::quick_on_mouse_move(int x, int y)
 {
     const Key k = find_quick_hot(x, y);
     if (k != quick_hover_) {
+        const Key old = quick_hover_;
         quick_hover_ = k;
-        InvalidateRect(quick_hwnd_, nullptr, FALSE);
+        invalidate_quick_key_rect(old);
+        invalidate_quick_key_rect(k);
     }
     if (!quick_tracking_) {
         TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, quick_hwnd_, 0 };
@@ -3307,7 +3445,7 @@ LRESULT MainWindow::quick_proc(UINT msg, WPARAM wp, LPARAM lp)
         HDC dc = BeginPaint(quick_hwnd_, &ps);
         RECT rc{};
         GetClientRect(quick_hwnd_, &rc);
-        paint_quick(dc, rc.right, rc.bottom);
+        paint_quick(dc, rc.right, rc.bottom, &ps.rcPaint);
         EndPaint(quick_hwnd_, &ps);
         return 0;
     }
@@ -3317,8 +3455,9 @@ LRESULT MainWindow::quick_proc(UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         quick_tracking_ = false;
         if (quick_hover_.valid()) {
+            const Key old = quick_hover_;
             quick_hover_ = Key{};
-            InvalidateRect(quick_hwnd_, nullptr, FALSE);
+            invalidate_quick_key_rect(old);
         }
         return 0;
     case WM_SETCURSOR:
@@ -3371,10 +3510,14 @@ LRESULT MainWindow::quick_proc(UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(quick_hwnd_, msg, wp, lp);
 }
 
-void MainWindow::paint_quick(HDC dc, int w, int h)
+void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
 {
     Canvas c;
-    if (!c.begin(dc, w, h, theme_.card, dpi_))
+    const int ox = dirty ? dirty->left : 0;
+    const int oy = dirty ? dirty->top : 0;
+    const int sw = dirty ? std::max(1, static_cast<int>(dirty->right - dirty->left)) : w;
+    const int sh = dirty ? std::max(1, static_cast<int>(dirty->bottom - dirty->top)) : h;
+    if (!c.begin(dc, sw, sh, theme_.card, dpi_, ox, oy))
         return;
 
     // Swap hover/pressed to the quick panel's own input state while reusing
@@ -3453,7 +3596,7 @@ void MainWindow::paint_quick(HDC dc, int w, int h)
 
     hover_ = saved_hover;
     pressed_ = saved_pressed;
-    c.end(0, 0);
+    c.end(ox, oy);
 }
 
 // ------------------------------------------------------------ startup splash --
@@ -3555,16 +3698,22 @@ void MainWindow::finish_startup_splash()
     if (!start_minimized_ && hwnd_ && !IsWindowVisible(hwnd_)) {
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         force_foreground(hwnd_);
+        // Splash ticks armed timer 4 at 1500 ms while hidden; restore 250 ms.
+        SetTimer(hwnd_, 4, 250, nullptr);
         rebuild_hot();
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateWindow(hwnd_);
     }
 }
 
-void MainWindow::paint_splash(HDC dc, int w, int h)
+void MainWindow::paint_splash(HDC dc, int w, int h, const RECT* dirty)
 {
     Canvas c;
-    if (!c.begin(dc, w, h, theme_.card, dpi_))
+    const int ox = dirty ? dirty->left : 0;
+    const int oy = dirty ? dirty->top : 0;
+    const int sw = dirty ? std::max(1, static_cast<int>(dirty->right - dirty->left)) : w;
+    const int sh = dirty ? std::max(1, static_cast<int>(dirty->bottom - dirty->top)) : h;
+    if (!c.begin(dc, sw, sh, theme_.card, dpi_, ox, oy))
         return;
     const int W = 420;
     c.ring(0, 0, w, h, S(16), std::max(1, S(1)), theme_.border, theme_.card);
@@ -3609,7 +3758,7 @@ void MainWindow::paint_splash(HDC dc, int w, int h)
         const int fill_r = bar_l + std::max(4, (bar_r - bar_l) * done / total);
         c.round_fill(S(bar_l), S(bar_y), S(fill_r), S(bar_y + 4), S(2), theme_.accent);
     }
-    c.end(0, 0);
+    c.end(ox, oy);
 }
 
 LRESULT MainWindow::splash_proc(UINT msg, WPARAM wp, LPARAM lp)
@@ -3622,7 +3771,7 @@ LRESULT MainWindow::splash_proc(UINT msg, WPARAM wp, LPARAM lp)
         HDC dc = BeginPaint(splash_hwnd_, &ps);
         RECT rc{};
         GetClientRect(splash_hwnd_, &rc);
-        paint_splash(dc, rc.right, rc.bottom);
+        paint_splash(dc, rc.right, rc.bottom, &ps.rcPaint);
         EndPaint(splash_hwnd_, &ps);
         return 0;
     }
@@ -3652,6 +3801,13 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         add_tray_icon();
         SetTimer(hwnd_, 4, 250, nullptr);
+        return 0;
+    case WM_ENTERSIZEMOVE:
+        in_size_move_ = true;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        in_size_move_ = false;
+        poll_links();
         return 0;
     case WM_SIZE:
         if (wp != SIZE_MINIMIZED) {
@@ -3690,7 +3846,7 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         HDC dc = BeginPaint(hwnd_, &ps);
         RECT rc{};
         GetClientRect(hwnd_, &rc);
-        paint(dc, rc.right, rc.bottom);
+        paint(dc, rc.right, rc.bottom, &ps.rcPaint);
         EndPaint(hwnd_, &ps);
         return 0;
     }
@@ -3707,8 +3863,10 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         }
         const Key k = find_hot(x, y);
         if (k != hover_) {
+            const Key old = hover_;
             hover_ = k;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate_key_rect(old);
+            invalidate_key_rect(k);
         }
         if (!mouse_tracking_) {
             TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, hwnd_, 0 };
@@ -3720,8 +3878,9 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         mouse_tracking_ = false;
         if (hover_.valid()) {
+            const Key old = hover_;
             hover_ = Key{};
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidate_key_rect(old);
         }
         return 0;
     case WM_SETCURSOR:
@@ -3809,11 +3968,17 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         if (wp == 1) {
             clear_notice();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            // Notice lives only in the bottom strip: repaint just that band.
+            RECT strip{ S(kContentX), S(574), S(kContentX + kContentW), S(574 + 44) };
+            InvalidateRect(hwnd_, &strip, FALSE);
             return 0;
         }
         if (wp == 4) {
-            poll_links();
+            // Polling enumerates processes/windows on the UI thread: never
+            // while the user drags the window. poll_links picks the cadence
+            // (250 ms on screen, 1500 ms hidden in the tray).
+            if (!in_size_move_)
+                poll_links();
             return 0;
         }
         if (wp == 5) {

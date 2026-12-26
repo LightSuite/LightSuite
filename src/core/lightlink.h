@@ -47,6 +47,8 @@ void lightlink_state_set_int(LightLinkState* state, const char* key, long long v
 int lightlink_publish(const char* app_key, const LightLinkState* state);
 
 /* ---- state reading (hub / peers) ---- */
+/* Parsed states are cached per app key by file mtime+size: an unchanged
+   state file is not re-read. Returns 1 when a state was read. */
 int lightlink_read_state(const char* app_key, LightLinkState* out);
 const char* lightlink_get_value(const LightLinkState* state, const char* key);
 long long lightlink_get_int(const LightLinkState* state, const char* key, long long fallback);

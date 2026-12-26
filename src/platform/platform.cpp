@@ -816,6 +816,49 @@ HWND find_app_main_window(const core::AppInfo& app)
     return search.visible ? search.visible : search.hidden;
 }
 
+// Batch variant of collect_app_windows: pids/window_visible are parallel to
+// the catalog (index = core::AppId). Same main-window filters as above.
+struct AppWindowsSearch {
+    const std::vector<std::vector<DWORD>>* pids = nullptr;
+    std::vector<char>* window_visible = nullptr;
+};
+
+BOOL CALLBACK collect_app_windows_batch(HWND hwnd, LPARAM lp)
+{
+    auto* search = reinterpret_cast<AppWindowsSearch*>(lp);
+    const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex_style & WS_EX_TOOLWINDOW)
+        return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr)
+        return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    int app_index = -1;
+    for (size_t i = 0; i < search->pids->size(); ++i) {
+        const std::vector<DWORD>& app_pids = (*search->pids)[i];
+        if (std::find(app_pids.begin(), app_pids.end(), pid) != app_pids.end()) {
+            app_index = static_cast<int>(i);
+            break;
+        }
+    }
+    if (app_index < 0)
+        return TRUE;
+    wchar_t title[256] = {};
+    const int len = GetWindowTextW(hwnd, title, 255);
+    if (len <= 0)
+        return TRUE;
+    const wchar_t* name = core::app_at(app_index).name;
+    if (!name)
+        return TRUE;
+    const std::wstring prefix = name;
+    const std::wstring text = title;
+    if (text.size() < prefix.size() || _wcsnicmp(text.c_str(), prefix.c_str(), prefix.size()) != 0)
+        return TRUE;
+    if (IsWindowVisible(hwnd))
+        (*search->window_visible)[static_cast<size_t>(app_index)] = 1;
+    return TRUE;
+}
+
 void force_window_foreground(HWND hwnd)
 {
     if (!hwnd || !IsWindow(hwnd))
@@ -912,6 +955,58 @@ bool app_instance_running(const core::AppInfo& app) {
 bool app_window_visible(const core::AppInfo& app) {
     HWND hwnd = find_app_main_window(app);
     return hwnd && IsWindowVisible(hwnd);
+}
+
+std::vector<AppRuntimeState> apps_runtime_states() {
+    const int count = core::app_count();
+    std::vector<AppRuntimeState> out(static_cast<size_t>(count));
+    std::vector<std::vector<DWORD>> pids(static_cast<size_t>(count));
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry;
+        ZeroMemory(&entry, sizeof(entry));
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                for (int i = 0; i < count; ++i) {
+                    const wchar_t* exe_name = core::app_at(i).exe_name;
+                    if (exe_name && _wcsicmp(entry.szExeFile, exe_name) == 0) {
+                        out[static_cast<size_t>(i)].running = true;
+                        pids[static_cast<size_t>(i)].push_back(entry.th32ProcessID);
+                        break;
+                    }
+                }
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+    }
+    // LightMonitor: the UI mutex decides (same rule as app_instance_running);
+    // any error other than FILE_NOT_FOUND keeps the process presence above.
+    for (int i = 0; i < count; ++i) {
+        const core::AppInfo& app = core::app_at(i);
+        if (!app.key || wcscmp(app.key, L"monitor") != 0)
+            continue;
+        HANDLE ui = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\LightMonitor.UI");
+        if (ui) {
+            CloseHandle(ui);
+            out[static_cast<size_t>(i)].running = true;
+        } else if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            out[static_cast<size_t>(i)].running = false;
+        }
+    }
+    bool any_pids = false;
+    for (const std::vector<DWORD>& app_pids : pids)
+        any_pids = any_pids || !app_pids.empty();
+    if (any_pids) {
+        std::vector<char> visible(static_cast<size_t>(count), 0);
+        AppWindowsSearch search;
+        search.pids = &pids;
+        search.window_visible = &visible;
+        EnumWindows(collect_app_windows_batch, reinterpret_cast<LPARAM>(&search));
+        for (int i = 0; i < count; ++i)
+            out[static_cast<size_t>(i)].window_visible = visible[static_cast<size_t>(i)] != 0;
+    }
+    return out;
 }
 
 bool app_minimize_window(const core::AppInfo& app) {

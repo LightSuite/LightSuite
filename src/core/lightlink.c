@@ -355,10 +355,52 @@ static void ll_parse_state_text(char* text, LightLinkState* out, int allow_reser
     }
 }
 
+/* Last parsed state per app key, keyed by (mtime, size) from
+   GetFileAttributesEx: a poll that finds the file unchanged copies the
+   cached parse instead of re-reading and re-parsing it. Like the globals
+   above, calls are expected to be serialized by the caller. A stat/read
+   race (atomic rename in between) only caches a stale stamp, so the next
+   poll sees a different stamp and re-reads. */
+#define LL_STATE_CACHE_ENTRIES 8
+
+typedef struct LightLinkStateCacheEntry {
+    char key[LIGHTLINK_KEY_MAX];
+    FILETIME mtime;
+    unsigned long long size;
+    int valid;
+    LightLinkState state;
+} LightLinkStateCacheEntry;
+
+static LightLinkStateCacheEntry g_state_cache[LL_STATE_CACHE_ENTRIES];
+static int g_state_cache_next = 0;
+
+static LightLinkStateCacheEntry* ll_state_cache_find(const char* key)
+{
+    int i;
+    for (i = 0; i < LL_STATE_CACHE_ENTRIES; ++i) {
+        if (strcmp(g_state_cache[i].key, key) == 0)
+            return &g_state_cache[i];
+    }
+    return NULL;
+}
+
+static LightLinkStateCacheEntry* ll_state_cache_slot(const char* key)
+{
+    LightLinkStateCacheEntry* entry = ll_state_cache_find(key);
+    if (entry)
+        return entry;
+    entry = &g_state_cache[g_state_cache_next];
+    g_state_cache_next = (g_state_cache_next + 1) % LL_STATE_CACHE_ENTRIES;
+    return entry;
+}
+
 int lightlink_read_state(const char* app_key, LightLinkState* out)
 {
     char path[MAX_PATH];
     char* text;
+    WIN32_FILE_ATTRIBUTE_DATA attrs;
+    LightLinkStateCacheEntry* entry;
+    unsigned long long size;
     if (!app_key || !ll_valid_key(app_key) || !out)
         return 0;
     lightlink_state_clear(out);
@@ -366,11 +408,35 @@ int lightlink_read_state(const char* app_key, LightLinkState* out)
         return 0;
     if (!ll_join3(path, sizeof(path), g_state_dir, "\\", app_key) || !ll_join3(path, sizeof(path), path, ".state", ""))
         return 0;
-    text = ll_read_small_file(path, LIGHTLINK_MAX_STATE_BYTES, NULL);
-    if (!text)
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &attrs) ||
+        (attrs.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        entry = ll_state_cache_find(app_key);
+        if (entry)
+            entry->valid = 0;
         return 0;
+    }
+    size = ((unsigned long long)attrs.nFileSizeHigh << 32) | (unsigned long long)attrs.nFileSizeLow;
+    entry = ll_state_cache_find(app_key);
+    if (entry && entry->valid && entry->size == size &&
+        CompareFileTime(&attrs.ftLastWriteTime, &entry->mtime) == 0) {
+        *out = entry->state;
+        return out->count > 0;
+    }
+    text = ll_read_small_file(path, LIGHTLINK_MAX_STATE_BYTES, NULL);
+    if (!text) {
+        if (entry)
+            entry->valid = 0;
+        return 0;
+    }
     ll_parse_state_text(text, out, 1);
     free(text);
+    entry = ll_state_cache_slot(app_key);
+    memset(entry, 0, sizeof(*entry));
+    ll_copy(entry->key, sizeof(entry->key), app_key);
+    entry->mtime = attrs.ftLastWriteTime;
+    entry->size = size;
+    entry->state = *out;
+    entry->valid = 1;
     return out->count > 0;
 }
 
