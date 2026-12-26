@@ -2062,7 +2062,7 @@ void MainWindow::rebuild_hot()
         {
             // Start mode segmented control: Silent | Minimized | Off
             const int y = 92 + 2 * 64;
-            const int seg_w = 78, seg_gap = 4;
+            const int seg_w = 78, seg_gap = 8;
             const int group_l = kContentX + kContentW - 16 - (3 * seg_w + 2 * seg_gap);
             for (int i = 0; i < 3; ++i) {
                 const int l = group_l + i * (seg_w + seg_gap);
@@ -2071,7 +2071,7 @@ void MainWindow::rebuild_hot()
         }
         {
             // Per-app start-mode card: Auto | Silent | Minimized | Off per app.
-            const int seg_w = 56, seg_gap = 3;
+            const int seg_w = 62, seg_gap = 8;
             const int group_l = kContentX + kContentW - 16 - (4 * seg_w + 3 * seg_gap);
             for (int app = 0; app < kAppCount; ++app) {
                 const int ry = 290 + app * 32;
@@ -2874,7 +2874,7 @@ void MainWindow::paint_settings(Canvas& c)
             theme_.text);
 
         if (mode_row) {
-            const int seg_w = 78, seg_gap = 4;
+            const int seg_w = 78, seg_gap = 8;
             const int group_l = cx + cw - 16 - (3 * seg_w + 2 * seg_gap);
             static const wchar_t* const kModes[3] = { L"Silent", L"Minimized", L"Off" };
             const int current = settings_.start_mode == core::StartMode::Minimized
@@ -2913,7 +2913,7 @@ void MainWindow::paint_settings(Canvas& c)
             const int card_y = y + 64;
             pill(c, cx, card_y, cx + cw, card_y + 172, 12, theme_.card, theme_.border);
             static const wchar_t* const kAppModes[4] = { L"Auto", L"Silent", L"Minimized", L"Off" };
-            const int seg_w = 56, seg_gap = 3;
+            const int seg_w = 62, seg_gap = 8;
             const int group_l = cx + cw - 16 - (4 * seg_w + 3 * seg_gap);
             for (int app = 0; app < kAppCount; ++app) {
                 const int ry = card_y + 6 + app * 32;
