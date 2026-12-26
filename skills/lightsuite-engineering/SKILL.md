@@ -48,11 +48,10 @@ description: Work on LightSuite's Win32 hub, LightLink bus, app install/uninstal
 
 ## Context Zoom
 
-- **Zoom in**: smallest repro, exact call site (e.g. wrong label/action, missing hwnd check).
-- **Zoom out**: before editing shared state (LightLink bus, settings serialization, hots cache, tray/quick-panel visibility state, background caps detection, job engine), enumerate every writer/consumer and re-check invariants: mode flags (`silent_running_`, `window_visible`, `minimize_phase_`), cached caps, panel visibility/hidden timestamps.
-- Levels: N0 pixel/message · N1 widget/action · N2 page/pipeline · N3 global state (settings, LightLink files, tray/panel, jobs) · N4 OS/shell/installers/UAC.
-- Mandatory zoom-out triggers: 2 failed attempts at one level; measurement contradicts the code; fix needs magic numbers/sleeps/special cases; works isolated but fails integrated; same symptom elsewhere; previous fix moved the problem.
-- Regression lesson: tray click closing the main window was a fix in `show_quick_panel` fighting a symptom; the real contract is "tray click only toggles the quick panel, never touches the main window".
+Method: condensed Context zoom in this repo's `AGENTS.md` (Portable agent rules) governs; an optional user-level fuller method may expand it when present. Do not fork the method here.
+LightSuite delta only — shared state to enumerate before editing: LightLink bus, settings serialization, hots cache, tray/quick-panel visibility state, background caps detection, job engine. Re-check mode flags (`silent_running_`, `window_visible`, `minimize_phase_`), cached caps, panel visibility/hidden timestamps.
+Local levels: N0 pixel/message · N1 widget/action · N2 page/pipeline · N3 global state (settings, LightLink files, tray/panel, jobs) · N4 OS/shell/installers/UAC.
+Regression lesson: tray click closing the main window was a fix in `show_quick_panel` fighting a symptom; the real contract is "tray click only toggles the quick panel, never touches the main window".
 
 ## Build and Verify
 

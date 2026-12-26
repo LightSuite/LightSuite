@@ -7,6 +7,17 @@ update or uninstall each app from its GitHub release, and a compact tray panel
 mirrors the same status. The five apps stay independent: each keeps its own
 repo, installer and release cadence, and works without LightSuite.
 
+## Portable agent rules (self-contained)
+
+This repo is self-contained: these rules apply in any clone, on any machine, with any agent tool or none. Optional user-level or workspace-level rules may add to — never replace — this block; identical wording across layers is intentional (loaders merge texts, they do not enforce precedence), so a rule needed everywhere is repeated verbatim instead of referenced.
+
+- Precedence: explicit user request > safety/Safe testing > this file > active repo skill > memory/history (never normative).
+- Safe by default (phase 1): investigation, tests, subagents, audits and docs-only work do not launch/close/kill/elevate/install/schedule apps, send synthetic input, trigger UAC, or touch the user's live session. Pure tests, static review, sandbox runs and attach-only measurement only; report what was not verified live.
+- Delivery (phase 2): only the parent session, only for code changes, only with the user present or on explicit request in this session. Subagents never deliver; they hand back build + checks + what was not verified live. A phase-2 code edit ends with the local rebuild installed/running (the copy this machine actually runs) left open for the user to test, with checks reported. Docs/rules-only and audit tasks end at phase 1 with a plain report.
+- Context zoom in debugging, fixes and edits (micro/macro): zoom in (micro) = smallest repro and exact call site before changing code; zoom out (macro) = who contains/controls it, who consumes the result, and shared state (caches, registries, handles, config) before editing shared infrastructure. A symptom in several surfaces ⇒ shared layer, zoom out; in exactly one place ⇒ zoom in. Enumerate every consumer/writer and re-check aliasing, cache-key completeness and cross-context reuse. Declare the level when diagnosing (not for trivial edits). This condensed form is the portable method; a fuller method in optional user-level rules may expand it when present, never contradict it.
+- Git/language: never commit/push/tag/publish unless explicitly asked; Conventional Commits in English. Chat in Spanish; code, docs and artifacts in English.
+- Verification/tests by phase: while iterating, compile only (use the repo's fast/skip-tests build path when one exists) and run only the pure test exe when pure logic changed. The full gate — complete build, full test set, installer/sandbox and visual checks — runs at phase-2 delivery, pre-release or release only; never run slow or invasive suites per iteration. Report actual output; if a check was not run or failed, say so plainly.
+
 ## Commands
 
 | Command | Purpose |
@@ -268,13 +279,14 @@ libraries. Links `winhttp`, `bcrypt`, `dwrite`, `gdiplus`, `version`, `dwmapi`.
 - `skills\lightsuite-ui\SKILL.md` - layout system, text hierarchy, pages, replica panels, quick panel, splash, visual gate.
 - `skills\lightsuite-release\SKILL.md` - version bump, packaging, repo hygiene grep, tag/CI/release workflow.
 - `skills\lightsuite-qa\SKILL.md` - safe verification playbook (unit tests, LightLink temp sandbox, installer sandbox, release checks).
+- `docs\memory.md` - short non-normative handoff log (newest/current entries operative; promote lasting invariants into this file or a skill).
 
 ## Verification
 
 - While iterating, compile only with `scripts\build.ps1 -SkipTests` (no test run
   per iteration). Before final delivery/reporting, run `cmd /c scripts\build.bat`
   once; it must end with `TEST_OK <n> checks` and `BUILD_OK`.
-- Launch `build\LightSuite.exe`; inspect Home, each app page, Settings and the
+- Live inspection (phase 2 or sandbox only): launch `build\LightSuite.exe`; inspect Home, each app page, Settings and the
   quick panel (`--quick`) in both light and dark themes where possible: check
   icon lit/grey states, alignment, no clipped text, hover/disabled buttons.
 - Do not run destructive install/uninstall smoke tests against real apps unless
@@ -283,6 +295,8 @@ libraries. Links `winhttp`, `bcrypt`, `dwrite`, `gdiplus`, `version`, `dwmapi`.
 
 ## Delivery
 
-- Every edit ends with the freshly built app running (`build\LightSuite.exe`
+- Delivery (phase 2 only, parent session; see Portable agent rules above):
+  for code changes, end with the freshly built app running (`build\LightSuite.exe`
   or `--minimized`) left open for inspection, plus the test/build output
-  reported. If something could not be verified, say so plainly.
+  reported. Subagents and docs-only tasks stop at phase 1 (build + tests +
+  plain report). If something could not be verified, say so plainly.
