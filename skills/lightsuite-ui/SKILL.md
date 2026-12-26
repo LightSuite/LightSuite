@@ -44,7 +44,7 @@ All UI is custom-painted with the shared Light visual layer: `Canvas` (32-bit DI
 
 ## Visual Verification Gate
 
-- When the user asks for captures/review, build, capture the affected pages with `PrintWindow(hwnd, hdc, 2)` (works occluded) and inspect alignment, spacing, clipped text, hierarchy and icon states.
+- When the user asks for captures/review, build, capture the affected pages with `PrintWindow` + `PW_RENDERFULLCONTENT` (works occluded) and inspect alignment, spacing, clipped text, hierarchy and icon states.
 - Do not launch, close or click apps in the user's live session on your own; follow the workspace Safe Testing rule. Never leave temp scripts/screenshots behind.
 
 ## Known UI Lessons
