@@ -7,6 +7,8 @@ description: Safe verification playbook for LightSuite (unit tests, LightLink sa
 
 Canonical method: Safe testing + elevated end-to-end UI QA in the workspace/global rules (criteria/evidence, negative controls, condition waits, `PrintWindow` capture, HWND `PostMessageW` driving, independent-state asserts, cleanup asserts). This skill only adds LightSuite-specific cases; phase/delivery rules live in repo `AGENTS.md`.
 
+Lean QA default per edit: one build/test pass and, for a UI change, inspect only the changed surface (at most 1-2 captures); rely on existing regression assertions; full matrices, pixel sweeps and coverage audits are pre-release only. Never weaken or delete a test to pass.
+
 ## Tests
 
 - `cmd /c scripts\build.bat` -> `TEST_OK <n> checks`, `LIGHTLINK_TEST_OK <n> checks`, `BUILD_OK`; iterate with `scripts\build.ps1 -SkipTests`.
