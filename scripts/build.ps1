@@ -2,74 +2,212 @@ param(
     [switch]$SkipTests
 )
 
+# Incremental build for LightSuite (invoked by scripts\build.bat / build.ps1).
+# Compiles each TU once into build\obj\ (.d dependency files from -MMD),
+# recompiles only changed sources/tracked headers, and relinks only when an
+# object, resource or library input is newer than its exe. Missing objects
+# compile in parallel. Delete build\obj to force a cold compile.
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
+Set-Location $Root
 $Build = Join-Path $Root 'build'
 if (-not (Test-Path $Build)) { New-Item -ItemType Directory -Force -Path $Build | Out-Null }
+$objDir = Join-Path $Build 'obj'
+New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 
-function Invoke-Step {
-    param([string]$Exe, [string[]]$Arguments, [string]$WorkDir)
-    Push-Location $WorkDir
-    try {
-        & $Exe @Arguments
-        if ($LASTEXITCODE -ne 0) {
-            throw "$Exe failed with exit code $LASTEXITCODE"
+$cxxflags = @('-std=c++17','-O2','-Wall','-Wextra','-DUNICODE','-D_UNICODE',
+    '-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00','-Isrc')
+$libs = @('-lgdiplus','-ldwrite','-lgdi32','-luser32','-lshell32','-lshlwapi',
+    '-lole32','-loleaut32','-luuid','-ladvapi32','-ldwmapi','-lcomctl32',
+    '-lwinhttp','-lbcrypt','-lversion')
+$linkCommon = @('-std=c++17','-O2','-municode','-mwindows',
+    '-specs=scripts\no-default-manifest.specs','-static-libgcc','-static-libstdc++')
+
+function Get-ObjPath([string]$src) {
+    $rel = $src.Replace($Root + '\', '')
+    $name = ($rel -replace '[\\/:\.]', '_')
+    return Join-Path $objDir ($name + '.o')
+}
+
+function Test-NeedsRebuild([string]$src, [string]$obj) {
+    if (-not (Test-Path $obj)) { return $true }
+    $objTime = (Get-Item $obj).LastWriteTime
+    if ((Get-Item $src).LastWriteTime -gt $objTime) { return $true }
+    $dep = $obj -replace '\.o$', '.d'
+    if (-not (Test-Path $dep)) { return $true }
+    $text = (Get-Content $dep -Raw) -replace '\\\r?\n', ' '
+    $colon = $text.IndexOf(':')
+    if ($colon -lt 0) { return $true }
+    foreach ($token in ($text.Substring($colon + 1) -split '\s+' | Where-Object { $_ })) {
+        $depPath = $token.Trim('"')
+        if ((Test-Path $depPath) -and ((Get-Item $depPath).LastWriteTime -gt $objTime)) {
+            return $true
         }
-    } finally {
-        Pop-Location
     }
+    return $false
 }
 
-# 1. Resources (icons, manifest, version info)
+function Build-Objects([string[]]$sources, [string]$label, [string[]]$extraFlags = @()) {
+    $objects = @()
+    $cores = [Environment]::ProcessorCount
+    $jobCount = [Math]::Min(8, [Math]::Max(1, $cores))
+    $running = @()
+    $failed = $null
+    $rebuilt = 0
+    foreach ($src in $sources) {
+        $full = Join-Path $Root $src
+        $obj = Get-ObjPath $full
+        $objects += $obj
+        if (-not (Test-NeedsRebuild $full $obj)) { continue }
+        while ($running.Count -ge $jobCount) {
+            $running = @($running | Where-Object { -not $_.Process.HasExited })
+            if ($running.Count -ge $jobCount) { Start-Sleep -Milliseconds 20 }
+        }
+        Write-Host "  CXX $src"
+        $dep = $obj -replace '\.o$', '.d'
+        $argsList = @($cxxflags) + $extraFlags + @('-MMD','-MP','-MF',$dep,'-c',$full,'-o',$obj)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'g++'
+        $psi.Arguments = (($argsList | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"','\"') + '"' } else { $_ } }) -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $false
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $running += [PSCustomObject]@{ Process = $proc; Source = $src }
+        $rebuilt++
+    }
+    foreach ($job in $running) {
+        $job.Process.WaitForExit()
+        if ($job.Process.ExitCode -ne 0 -and -not $failed) { $failed = $job.Source }
+    }
+    if ($failed) { throw "compile failed: $failed" }
+    Write-Host "$label`: $rebuilt recompiled, $($sources.Count) total"
+    return $objects
+}
+
+function Test-NeedsLink([string]$exe, [string[]]$inputs) {
+    if (-not (Test-Path $exe)) { return $true }
+    $exeTime = (Get-Item $exe).LastWriteTime
+    foreach ($i in $inputs) {
+        if ((Test-Path $i) -and ((Get-Item $i).LastWriteTime -gt $exeTime)) { return $true }
+    }
+    return $false
+}
+
+function Needs-Resource([string]$out, [string[]]$inputs) {
+    if (-not (Test-Path $out)) { return $true }
+    $t = (Get-Item $out).LastWriteTime
+    foreach ($i in $inputs) {
+        if ((Test-Path $i) -and ((Get-Item $i).LastWriteTime -gt $t)) { return $true }
+    }
+    return $false
+}
+
+# ---- 1. Resources ----
 $res = Join-Path $Build 'lightsuite.res'
-Invoke-Step -Exe 'windres' -Arguments @('-I', (Join-Path $Root 'src'), '-I', '.', 'LightSuite.rc', '-O', 'coff', '-o', $res) -WorkDir (Join-Path $Root 'resources')
+$resInputs = @('resources\LightSuite.rc', 'resources\lightsuite.ico', 'src\app_version.h', 'src\app.manifest')
+if (Needs-Resource $res $resInputs) {
+    Write-Host '  RC resources\LightSuite.rc'
+    & windres -I src -I resources resources\LightSuite.rc -O coff -o $res
+    if ($LASTEXITCODE -ne 0) { throw 'resource compile failed' }
+}
 
-# 2. LightLink transport object (pure C, shared verbatim with the apps)
+# ---- 2. LightLink transport object (pure C) ----
 $linkObj = Join-Path $Build 'lightlink.o'
-Invoke-Step -Exe 'gcc' -Arguments @('-std=c11', '-O2', '-Wall', '-Wextra', '-Isrc', '-c', 'src\core\lightlink.c', '-o', $linkObj) -WorkDir $Root
+if (Needs-Resource $linkObj @('src\core\lightlink.c', 'src\core\lightlink.h')) {
+    Write-Host '  CC src\core\lightlink.c'
+    & gcc -std=c11 -O2 -Wall -Wextra -Isrc -c src\core\lightlink.c -o $linkObj
+    if ($LASTEXITCODE -ne 0) { throw 'lightlink compile failed' }
+}
 
-# 3. Pure core + LightLink tests
+# ---- 3. Pure core + LightLink tests ----
+$coreSources = @(Get-ChildItem 'src\core' -Filter '*.cpp' | ForEach-Object { 'src\core\' + $_.Name })
+$coreObjs = Build-Objects $coreSources 'core'
 if (-not $SkipTests) {
-    $coreSrc = @(Get-ChildItem (Join-Path $Root 'src\core') -Filter '*.cpp' | ForEach-Object { $_.FullName })
+    $testObjs = Build-Objects @('src\tests\test_main.cpp') 'test_main'
     $testExe = Join-Path $Build 'LightSuite-tests.exe'
-    $testArgs = @('-std=c++17', '-O2', '-Wall', '-Wextra', '-Isrc') + $coreSrc + @(
-        (Join-Path $Root 'src\tests\test_main.cpp'),
-        '-o', $testExe
-    )
-    Invoke-Step -Exe 'g++' -Arguments $testArgs -WorkDir $Root
-    Invoke-Step -Exe $testExe -Arguments @() -WorkDir $Root
+    if (Test-NeedsLink $testExe ($coreObjs + $testObjs)) {
+        Write-Host '  LINK build\LightSuite-tests.exe'
+        $linkArgs = @($coreObjs) + @($testObjs) + @('-o', $testExe)
+        & g++ @cxxflags @linkArgs
+        if ($LASTEXITCODE -ne 0) { throw 'tests link failed' }
+    }
+    & $testExe
+    if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
 
+    $linkTestObjs = Build-Objects @('src\tests\test_lightlink.cpp') 'test_lightlink'
     $linkTestExe = Join-Path $Build 'LightLink-tests.exe'
-    Invoke-Step -Exe 'g++' -Arguments @('-std=c++17', '-O2', '-Wall', '-Wextra', '-Isrc', (Join-Path $Root 'src\tests\test_lightlink.cpp'), $linkObj, '-o', $linkTestExe) -WorkDir $Root
-    Invoke-Step -Exe $linkTestExe -Arguments @() -WorkDir $Root
+    if (Test-NeedsLink $linkTestExe ($linkTestObjs + @($linkObj))) {
+        Write-Host '  LINK build\LightLink-tests.exe'
+        $linkArgs = @($linkTestObjs) + @($linkObj) + @('-o', $linkTestExe)
+        & g++ @cxxflags @linkArgs
+        if ($LASTEXITCODE -ne 0) { throw 'lightlink tests link failed' }
+    }
+    & $linkTestExe
+    if ($LASTEXITCODE -ne 0) { throw 'lightlink tests failed' }
 }
 
-# 4. Application
-$appSrc = @()
-foreach ($dir in 'src\core', 'src\platform', 'src\ui') {
-    $appSrc += @(Get-ChildItem (Join-Path $Root $dir) -Filter '*.cpp' | ForEach-Object { $_.FullName })
+# ---- 4. Application + render + setup objects ----
+$platformSources = @(Get-ChildItem 'src\platform' -Filter '*.cpp' | ForEach-Object { 'src\platform\' + $_.Name })
+$uiSources = @(Get-ChildItem 'src\ui' -Filter '*.cpp' | ForEach-Object { 'src\ui\' + $_.Name })
+$platformObjs = Build-Objects $platformSources 'platform'
+$uiObjs = Build-Objects $uiSources 'ui'
+$uiWithoutMainWindow = @()
+for ($i = 0; $i -lt $uiSources.Count; $i++) {
+    if ($uiSources[$i] -ne 'src\ui\main_window.cpp') { $uiWithoutMainWindow += $uiObjs[$i] }
 }
-$libs = @(
-    '-lgdiplus', '-ldwrite', '-lgdi32', '-luser32', '-lshell32', '-lshlwapi',
-    '-lole32', '-loleaut32', '-luuid', '-ladvapi32', '-ldwmapi', '-lcomctl32',
-    '-lwinhttp', '-lbcrypt', '-lversion'
-)
-$appArgs = @(
-    '-std=c++17', '-O2', '-Wall', '-Wextra', '-DUNICODE', '-D_UNICODE',
-    '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-Isrc', '-municode', '-mwindows',
-    '-specs=scripts\no-default-manifest.specs', '-static-libgcc', '-static-libstdc++'
-) + $appSrc + @((Join-Path $Root 'src\main.cpp'), $linkObj, $res, '-o', (Join-Path $Build 'LightSuite.exe')) + $libs
-Invoke-Step -Exe 'g++' -Arguments $appArgs -WorkDir $Root
+$mainObjs = Build-Objects @('src\main.cpp') 'main'
 
-# 5. Setup / uninstaller (embeds build\LightSuite.exe as RCDATA 501)
+$appExe = Join-Path $Build 'LightSuite.exe'
+$appInputs = @($mainObjs) + @($coreObjs) + @($platformObjs) + @($uiObjs) + @($linkObj, $res)
+if (Test-NeedsLink $appExe $appInputs) {
+    Write-Host '  LINK build\LightSuite.exe'
+    $linkArgs = $appInputs + @('-o', $appExe)
+    & g++ @linkCommon @linkArgs @libs
+    if ($LASTEXITCODE -ne 0) { throw 'app link failed' }
+} else {
+    Write-Host 'app up to date'
+}
+
+# 4b. DEV sandbox copy (warn-not-fail when a running DEV instance holds it).
+$devExe = Join-Path $Build 'LightSuite-DEV.exe'
+try {
+    Copy-Item -LiteralPath $appExe -Destination $devExe -Force -ErrorAction Stop
+} catch {
+    Write-Warning "Could not update $devExe (locked by a running DEV instance?): $($_.Exception.Message)"
+}
+
+# 5. Setup / uninstaller (embeds build\LightSuite.exe as RCDATA 501).
 $setupRes = Join-Path $Build 'lightsuite_setup.res'
-Invoke-Step -Exe 'windres' -Arguments @('-I', (Join-Path $Root 'src'), '-I', (Join-Path $Root 'resources'), 'resources\LightSuiteSetup.rc', '-O', 'coff', '-o', $setupRes) -WorkDir $Root
-$setupUiSrc = @('src\ui\theme.cpp', 'src\ui\text.cpp', 'src\ui\gfx.cpp', 'src\ui\widgets.cpp' | ForEach-Object { Join-Path $Root $_ })
-$setupArgs = @(
-    '-std=c++17', '-O2', '-Wall', '-Wextra', '-DUNICODE', '-D_UNICODE',
-    '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-Isrc', '-Isrc\ui', '-municode', '-mwindows',
-    '-specs=scripts\no-default-manifest.specs', '-static-libgcc', '-static-libstdc++'
-) + @((Join-Path $Root 'src\setup\setup.cpp')) + $setupUiSrc + @($setupRes, '-o', (Join-Path $Build 'LightSuiteSetup.exe')) + $libs
-Invoke-Step -Exe 'g++' -Arguments $setupArgs -WorkDir $Root
+$setupResInputs = @('resources\LightSuiteSetup.rc', 'resources\lightsuite.ico', 'src\setup\setup.manifest',
+    'src\app_version.h', $appExe)
+if (Needs-Resource $setupRes $setupResInputs) {
+    Write-Host '  RC resources\LightSuiteSetup.rc'
+    & windres -I src -I resources resources\LightSuiteSetup.rc -O coff -o $setupRes
+    if ($LASTEXITCODE -ne 0) { throw 'setup resource compile failed' }
+}
+$setupObjs = Build-Objects @('src\setup\setup.cpp') 'setup' @('-Isrc\ui')
+$setupUiObjs = @()
+for ($i = 0; $i -lt $uiSources.Count; $i++) {
+    $n = Split-Path $uiSources[$i] -Leaf
+    if ($n -in @('theme.cpp', 'text.cpp', 'gfx.cpp', 'widgets.cpp')) { $setupUiObjs += $uiObjs[$i] }
+}
+$setupExe = Join-Path $Build 'LightSuiteSetup.exe'
+if (Test-NeedsLink $setupExe ($setupObjs + $setupUiObjs + @($setupRes))) {
+    Write-Host '  LINK build\LightSuiteSetup.exe'
+    $linkArgs = @($setupObjs) + @($setupUiObjs) + @($setupRes, '-o', $setupExe)
+    & g++ @linkCommon @linkArgs @libs
+    if ($LASTEXITCODE -ne 0) { throw 'setup link failed' }
+}
+
+# 6. Windowless render harness (tests only; unity-includes main_window.cpp).
+$renderObjs = Build-Objects @('src\tests\render_main.cpp') 'render_main'
+$renderExe = Join-Path $Build 'LightSuiteRender.exe'
+$renderInputs = @($renderObjs) + @($coreObjs) + @($platformObjs) + @($uiWithoutMainWindow) + @($linkObj, $res)
+if (Test-NeedsLink $renderExe $renderInputs) {
+    Write-Host '  LINK build\LightSuiteRender.exe'
+    $linkArgs = @('-std=c++17','-O2','-specs=scripts\no-default-manifest.specs','-static-libgcc','-static-libstdc++') + $renderInputs + @('-o', $renderExe)
+    & g++ @linkArgs @libs
+    if ($LASTEXITCODE -ne 0) { throw 'render link failed' }
+}
 
 Write-Host 'BUILD_OK'

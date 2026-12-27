@@ -45,14 +45,17 @@ public:
 
     bool create(bool start_minimized);
     HWND hwnd() const { return hwnd_; }
+    // Runtime (dev-aware) main window class name (used by other instances).
+    static const wchar_t* class_name();
     void start_initial_checks();
     void open_quick_panel() { show_quick_panel(); }
 
 private:
     static constexpr int kAppCount = static_cast<int>(core::AppId::Count);
-    static constexpr const wchar_t* kWindowClass = L"LightSuite.MainWindow";
-    static constexpr const wchar_t* kQuickClass = L"LightSuite.QuickPanel";
-    static constexpr const wchar_t* kSplashClass = L"LightSuite.Splash";
+    // Runtime (dev-aware) window class names.
+    static const wchar_t* quick_class();
+    static const wchar_t* splash_class();
+    static std::wstring window_title();
 
     enum class Page { Home, App, Settings };
     enum class ButtonStyle { Primary, Secondary, Danger, DangerSolid };

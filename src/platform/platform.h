@@ -12,8 +12,19 @@
 // fire on the calling worker thread.
 namespace platform {
 
+// ---------------------------------------------------------------- dev mode
+// DEV sandbox (read-only observer): detected in wWinMain before any other
+// init (exe name "-DEV." and/or --dev). In dev the suite may observe and
+// render, but installing/updating/uninstalling/launching/closing/
+// terminating any real app, LightLink sends, autostart writes and network
+// update checks are walled off at the lowest layer (suite_can_mutate()).
+void suite_set_dev_mode(bool dev);
+bool suite_dev_mode();
+const wchar_t* suite_data_dir_name(); // "LightSuite" or "LightSuite-DEV"
+bool suite_can_mutate();              // false in dev; guards every hard wall
+
 // ---------------------------------------------------------------- paths/files
-std::wstring suite_data_dir();      // %LOCALAPPDATA%\LightSuite
+std::wstring suite_data_dir();      // %LOCALAPPDATA%\LightSuite[-DEV]
 std::wstring downloads_dir();       // suite_data_dir()\downloads
 std::wstring cache_dir();           // suite_data_dir()\cache
 std::wstring settings_path();       // suite_data_dir()\settings.ini

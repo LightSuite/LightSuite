@@ -19,11 +19,18 @@
 #include <string>
 #include <vector>
 
+#include "core/identity.h"
 #include "core/lightlink.h"
 #include "platform/internal.h"
 #include "platform/platform.h"
 
 namespace platform {
+static bool g_suite_dev_mode = false;
+void suite_set_dev_mode(bool dev) { g_suite_dev_mode = dev; }
+bool suite_dev_mode() { return g_suite_dev_mode; }
+const wchar_t* suite_data_dir_name() { return core::suite_identity(g_suite_dev_mode).data_dir_name; }
+bool suite_can_mutate() { return !g_suite_dev_mode; }
+
 namespace detail {
 
 std::wstring widen(const std::string& utf8) {
@@ -338,7 +345,7 @@ bool write_all(HANDLE file, const char* data, size_t size) {
 
 std::wstring suite_data_dir() {
     std::wstring local = query_known_folder_or_env(FOLDERID_LocalAppData, L"LOCALAPPDATA");
-    return join_path(local, L"LightSuite");
+    return join_path(local, suite_data_dir_name());
 }
 
 std::wstring downloads_dir() {
@@ -668,6 +675,7 @@ bool autostart_enabled() {
 }
 
 bool set_autostart(bool enabled) {
+    if (!suite_can_mutate()) return false; // DEV: refuse, never touch the Run key
     const wchar_t* run_key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     if (enabled) {
         std::wstring exe = exe_path();
@@ -733,6 +741,7 @@ void write_release_cache(const std::wstring& repo, const std::string& json) {
 // ------------------------------------------------------- processes / shell
 
 bool process_running(const std::wstring& exe_name) {
+    if (!suite_can_mutate()) return false; // DEV: no real app state enumeration
     std::wstring target = file_name(exe_name);
     if (target.empty()) return false;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -895,6 +904,7 @@ void force_window_foreground(HWND hwnd)
 
 bool bring_existing_to_front(const core::AppInfo& app, int wait_ms)
 {
+    if (!suite_can_mutate()) return false;
     const DWORD start = GetTickCount();
     for (;;) {
         HWND hwnd = find_app_main_window(app);
@@ -913,6 +923,7 @@ bool bring_existing_to_front(const core::AppInfo& app, int wait_ms)
 // even when the process is elevated (LightAPM) or hides in the tray.
 bool request_show_window(const core::AppInfo& app, int wait_ms)
 {
+    if (suite_dev_mode()) return false;
     if (!app.key)
         return false;
     const std::string key = detail::narrow(app.key);
@@ -938,6 +949,7 @@ bool request_show_window(const core::AppInfo& app, int wait_ms)
 } // namespace
 
 bool app_instance_running(const core::AppInfo& app) {
+    if (!suite_can_mutate()) return false; // DEV: no real app state enumeration
     if (!app.exe_name)
         return false;
     if (app.key && wcscmp(app.key, L"monitor") == 0) {
@@ -953,12 +965,15 @@ bool app_instance_running(const core::AppInfo& app) {
 }
 
 bool app_window_visible(const core::AppInfo& app) {
+    if (!suite_can_mutate()) return false;
     HWND hwnd = find_app_main_window(app);
     return hwnd && IsWindowVisible(hwnd);
 }
 
 std::vector<AppRuntimeState> apps_runtime_states() {
     const int count = core::app_count();
+    if (!suite_can_mutate())
+        return std::vector<AppRuntimeState>(static_cast<size_t>(count)); // DEV: no enumeration
     std::vector<AppRuntimeState> out(static_cast<size_t>(count));
     std::vector<std::vector<DWORD>> pids(static_cast<size_t>(count));
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1010,6 +1025,7 @@ std::vector<AppRuntimeState> apps_runtime_states() {
 }
 
 bool app_minimize_window(const core::AppInfo& app) {
+    if (!suite_can_mutate()) return false;
     HWND hwnd = find_app_main_window(app);
     if (!hwnd || !IsWindowVisible(hwnd))
         return false;
@@ -1018,6 +1034,7 @@ bool app_minimize_window(const core::AppInfo& app) {
 }
 
 bool app_window_iconic(const core::AppInfo& app) {
+    if (!suite_can_mutate()) return false;
     HWND hwnd = find_app_main_window(app);
     // A taskbar button needs minimized AND visible: SW_MINIMIZE on a hidden
     // window sets the iconic flag but leaves it hidden (no taskbar button).
@@ -1025,6 +1042,7 @@ bool app_window_iconic(const core::AppInfo& app) {
 }
 
 bool app_iconify_window(const core::AppInfo& app) {
+    if (suite_dev_mode()) return false;
     HWND hwnd = find_app_main_window(app);
     if (!hwnd)
         return false;
@@ -1043,6 +1061,7 @@ bool app_iconify_window(const core::AppInfo& app) {
 }
 
 bool app_hide_window(const core::AppInfo& app) {
+    if (suite_dev_mode()) return false;
     HWND hwnd = find_app_main_window(app);
     if (!hwnd)
         return false;
@@ -1051,6 +1070,7 @@ bool app_hide_window(const core::AppInfo& app) {
 }
 
 void app_request_show(const core::AppInfo& app) {
+    if (suite_dev_mode()) return;
     if (!app.key)
         return;
     AllowSetForegroundWindow(ASFW_ANY);
@@ -1059,6 +1079,7 @@ void app_request_show(const core::AppInfo& app) {
 }
 
 bool close_app(const core::AppInfo& app) {
+    if (suite_dev_mode()) return false;
     HWND hwnd = find_app_main_window(app);
     if (!hwnd)
         return false;
@@ -1067,6 +1088,7 @@ bool close_app(const core::AppInfo& app) {
 }
 
 bool launch_app(const core::AppInfo& app, const InstalledInfo& info) {
+    if (suite_dev_mode()) return false;
     std::wstring exe = info.exe_path;
     if (exe.empty() && !info.install_dir.empty() && app.exe_name) {
         exe = join_path(info.install_dir, app.exe_name);
@@ -1134,6 +1156,7 @@ static std::wstring app_exe_path(const core::AppInfo& app, const InstalledInfo& 
 }
 
 int app_background_caps(const core::AppInfo& app, const InstalledInfo& info) {
+    if (!suite_can_mutate()) return 0; // DEV: never read another app's exe
     if (!app.exe_name)
         return 0;
     const std::string bytes = read_exe_bytes(app_exe_path(app, info));
@@ -1148,6 +1171,7 @@ int app_background_caps(const core::AppInfo& app, const InstalledInfo& info) {
 }
 
 bool launch_app_background(const core::AppInfo& app, const InstalledInfo& info) {
+    if (suite_dev_mode()) return false;
     // Anti-collision rule: a running instance (background or visible) is left
     // untouched; the single-instance mutex in each app is the backstop.
     if (app_instance_running(app))
@@ -1183,6 +1207,7 @@ bool launch_app_background(const core::AppInfo& app, const InstalledInfo& info) 
 }
 
 bool terminate_app(const core::AppInfo& app) {
+    if (suite_dev_mode()) return false;
     if (!app.exe_name) return false;
     std::wstring target = file_name(app.exe_name);
     if (target.empty()) return false;
@@ -1219,6 +1244,7 @@ bool terminate_app(const core::AppInfo& app) {
 }
 
 bool shell_open(const std::wstring& path) {
+    if (!suite_can_mutate()) return false; // DEV: never launch Explorer/shell targets
     if (path.empty()) return false;
     HINSTANCE rc = ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr,
                                  SW_SHOWNORMAL);
@@ -1226,6 +1252,7 @@ bool shell_open(const std::wstring& path) {
 }
 
 bool shell_open_url(const std::wstring& url) {
+    if (!suite_can_mutate()) return false; // DEV: never open a browser/URL
     if (url.empty()) return false;
     HINSTANCE rc = ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr,
                                  SW_SHOWNORMAL);

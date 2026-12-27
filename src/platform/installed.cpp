@@ -113,6 +113,10 @@ std::wstring display_icon_to_path(const std::wstring& raw) {
 
 InstalledInfo detect_installed(const core::AppInfo& app) {
     InstalledInfo info;
+    // DEV sandbox: never enumerate real installs (registry/portable folders);
+    // the windowless harness drives fake catalog state instead.
+    if (!suite_can_mutate())
+        return info;
     const std::wstring exe_name = app.exe_name ? app.exe_name : L"";
     const std::wstring uninstall_key = app.uninstall_key ? app.uninstall_key : L"";
     const std::wstring subkey =

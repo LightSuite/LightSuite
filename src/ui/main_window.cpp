@@ -16,6 +16,8 @@
 
 #include "ui_style.h"
 #include "widgets.h"
+#include "core/identity.h"
+#include "platform/platform.h"
 
 namespace {
 
@@ -240,10 +242,31 @@ LRESULT CALLBACK MainWindow::splash_proc_static(HWND hwnd, UINT msg, WPARAM wp, 
     return self->splash_proc(msg, wp, lp);
 }
 
+const wchar_t* MainWindow::class_name() {
+    return core::suite_identity(platform::suite_dev_mode()).main_class;
+}
+const wchar_t* MainWindow::quick_class() {
+    return core::suite_identity(platform::suite_dev_mode()).quick_class;
+}
+const wchar_t* MainWindow::splash_class() {
+    return core::suite_identity(platform::suite_dev_mode()).splash_class;
+}
+
+std::wstring MainWindow::window_title() {
+    return core::suite_identity(platform::suite_dev_mode()).window_title;
+}
+
 MainWindow::MainWindow(HINSTANCE instance, const std::wstring& initial_page) : instance_(instance), icons_(instance)
 {
     settings_ = platform::load_settings();
-    settings_.start_with_windows = platform::autostart_enabled();
+    if (platform::suite_dev_mode()) {
+        // Read-only observer: never touch prod autostart value.
+        settings_.start_with_windows = false;
+        settings_.check_updates_on_start = false;
+        settings_.start_mode = core::StartMode::Off;
+    } else {
+        settings_.start_with_windows = platform::autostart_enabled();
+    }
     theme_ = load_theme(0);
     dpi_ = 96;
     fonts_ = make_suite_fonts(dpi_);
@@ -279,7 +302,7 @@ void MainWindow::register_classes()
     wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(AppIcons::kSuite));
     wc.hIconSm = wc.hIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = kWindowClass;
+    wc.lpszClassName = class_name();
     RegisterClassExW(&wc);
 
     WNDCLASSEXW qc{};
@@ -288,7 +311,7 @@ void MainWindow::register_classes()
     qc.lpfnWndProc = quick_proc_static;
     qc.hInstance = instance_;
     qc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    qc.lpszClassName = kQuickClass;
+    qc.lpszClassName = quick_class();
     RegisterClassExW(&qc);
 
     WNDCLASSEXW sc{};
@@ -297,7 +320,7 @@ void MainWindow::register_classes()
     sc.lpfnWndProc = splash_proc_static;
     sc.hInstance = instance_;
     sc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    sc.lpszClassName = kSplashClass;
+    sc.lpszClassName = splash_class();
     RegisterClassExW(&sc);
 
     if (!taskbar_created_msg_)
@@ -337,7 +360,8 @@ HWND MainWindow::create_quick_window()
     // owner in the z-order, so foregrounding the panel raised the main window
     // above whatever covered it. Lifetime is handled explicitly: WM_CLOSE
     // hides the panel and WM_DESTROY destroys it.
-    HWND q = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kQuickClass, L"LightSuite", WS_POPUP, 0, 0, 10, 10,
+    HWND q = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, quick_class(),
+                             core::suite_identity(platform::suite_dev_mode()).quick_title, WS_POPUP, 0, 0, 10, 10,
                              nullptr, nullptr, instance_, this);
     return q;
 }
@@ -360,7 +384,8 @@ bool MainWindow::create(bool start_minimized)
     const int win_w = rc.right - rc.left;
     const int win_h = rc.bottom - rc.top;
 
-    hwnd_ = CreateWindowExW(ex, kWindowClass, L"LightSuite v" LIGHTSUITE_VERSION_WIDE, style, 0, 0, win_w, win_h,
+    const std::wstring main_title = window_title();
+    hwnd_ = CreateWindowExW(ex, class_name(), main_title.c_str(), style, 0, 0, win_w, win_h,
                             nullptr, nullptr, instance_, this);
     if (!hwnd_)
         return false;
@@ -374,21 +399,23 @@ bool MainWindow::create(bool start_minimized)
     // are raised invisibly before the window appears, so the suite opens with
     // their live state ready. Apps that are not installed simply stay as
     // Install cards; older builds without --silent are left closed rather than
-    // opened visibly.
+    // opened visibly. Disabled in DEV (read-only observer: never launch apps).
     bool wait_for_apps = false;
-    for (int i = 0; i < kAppCount; ++i) {
-        const core::StartMode mode = core::effective_start_mode(settings_, static_cast<core::AppId>(i));
-        if (mode == core::StartMode::Off)
-            continue;
-        const AppState& a = apps_[i];
-        if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
-            continue;
-        const bool minimized_mode = mode == core::StartMode::Minimized;
-        if (minimized_mode || !a.installed.running) {
-            startup_wait_[static_cast<size_t>(i)] = true;
-            if (minimized_mode)
-                minimize_phase_[static_cast<size_t>(i)] = 1;
-            wait_for_apps = true;
+    if (!platform::suite_dev_mode()) {
+        for (int i = 0; i < kAppCount; ++i) {
+            const core::StartMode mode = core::effective_start_mode(settings_, static_cast<core::AppId>(i));
+            if (mode == core::StartMode::Off)
+                continue;
+            const AppState& a = apps_[i];
+            if (!a.installed.installed || background_caps_[static_cast<size_t>(i)] == 0)
+                continue;
+            const bool minimized_mode = mode == core::StartMode::Minimized;
+            if (minimized_mode || !a.installed.running) {
+                startup_wait_[static_cast<size_t>(i)] = true;
+                if (minimized_mode)
+                    minimize_phase_[static_cast<size_t>(i)] = 1;
+                wait_for_apps = true;
+            }
         }
     }
     poll_links(); // launches the pending silent apps and reads existing state
@@ -411,6 +438,11 @@ bool MainWindow::create(bool start_minimized)
 
 void MainWindow::start_initial_checks()
 {
+    if (platform::suite_dev_mode()) {
+        // Read-only observer: never hit the network for update checks.
+        start_check(false, false);
+        return;
+    }
     start_check(false, settings_.check_updates_on_start);
 }
 
@@ -576,7 +608,7 @@ void MainWindow::poll_links()
     const std::vector<platform::AppRuntimeState> runtime = platform::apps_runtime_states();
     for (int i = 0; i < kAppCount; ++i) {
         LightLinkState st;
-        bool ok = lightlink_read_state(app_key_utf8(i).c_str(), &st);
+        bool ok = !platform::suite_dev_mode() && lightlink_read_state(app_key_utf8(i).c_str(), &st);
         if (ok) {
             const long long updated = lightlink_get_int(&st, "updated", 0);
             if (updated <= 0 || now - updated > 4000 || now < updated - 5000)
@@ -640,6 +672,7 @@ void MainWindow::poll_links()
     // tray-only. Off is launcher-only. Open later shows the same process —
     // never a second copy.
     for (int i = 0; i < kAppCount; ++i) {
+        if (platform::suite_dev_mode()) continue;
         AppState& a = apps_[i];
         if (a.installed.running) {
             auto_silent_tried_[static_cast<size_t>(i)] = false;
@@ -715,6 +748,7 @@ void MainWindow::poll_links()
 
 void MainWindow::send_link_command(int app, const char* cmd)
 {
+    if (platform::suite_dev_mode()) return;
     if (app < 0 || app >= kAppCount)
         return;
     if (!lightlink_send_command(app_key_utf8(app).c_str(), cmd, nullptr))
@@ -723,6 +757,7 @@ void MainWindow::send_link_command(int app, const char* cmd)
 
 void MainWindow::send_link_command_int(int app, const char* cmd, int value)
 {
+    if (platform::suite_dev_mode()) return;
     if (app < 0 || app >= kAppCount)
         return;
     char buf[32];
@@ -1131,7 +1166,8 @@ void MainWindow::check_worker(HWND hwnd, bool force, bool allow_network)
         bool got = false;
         if (!force && platform::read_release_cache(info.repo, 6 * 3600, raw))
             got = !raw.empty();
-        if (!got && allow_network) {
+        // DEV: never hit the network for release metadata (http also refuses).
+        if (!got && allow_network && platform::suite_can_mutate()) {
             const std::wstring url = std::wstring(L"https://api.github.com/repos/LightSuite/") + info.repo +
                                      L"/releases/latest";
             std::string body;
@@ -2960,7 +2996,7 @@ void MainWindow::paint_settings(Canvas& c)
     const int cx = kContentX;
     const int cw = kContentW;
     txt(c, fonts_.page_title, L"Settings", cx, 16, cx + 400, 44, DT_LEFT, theme_.text);
-    txt(c, fonts_.small, L"LightSuite v" LIGHTSUITE_VERSION_WIDE, cx, 42, cx + 520, 60, DT_LEFT, theme_.text2);
+    txt(c, fonts_.small, core::suite_identity(platform::suite_dev_mode()).version_label, cx, 42, cx + 520, 60, DT_LEFT, theme_.text2);
 
     auto draw_switch = [&](int x, int y, bool on) {
         const COLORREF track = on ? theme_.accent : blend_color(theme_.control, theme_.text2, 0.55);
@@ -3139,7 +3175,7 @@ void MainWindow::add_tray_icon()
                                                LR_DEFAULTCOLOR));
     if (!nid_.hIcon)
         nid_.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(AppIcons::kSuite));
-    wcsncpy(nid_.szTip, L"LightSuite", 127);
+    wcsncpy(nid_.szTip, core::suite_identity(platform::suite_dev_mode()).tray_tip_base, 127);
     nid_.szTip[127] = 0;
     tray_added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
     update_tray_tip();
@@ -3161,8 +3197,8 @@ void MainWindow::update_tray_tip()
 {
     if (!tray_added_)
         return;
-    std::wstring tip = L"LightSuite v" LIGHTSUITE_VERSION_WIDE L" - " + std::to_wstring(installed_count()) +
-                       L"/5 installed";
+    std::wstring tip = core::suite_identity(platform::suite_dev_mode()).version_label + L" - " +
+                       std::to_wstring(installed_count()) + L"/5 installed";
     const int u = update_count();
     if (u > 0)
         tip += L" - " + std::to_wstring(u) + (u == 1 ? L" update" : L" updates");
@@ -3520,6 +3556,9 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
     if (!c.begin(dc, sw, sh, theme_.card, dpi_, ox, oy))
         return;
 
+    // Logical panel width: w/h are physical client pixels (used only for the
+    // canvas/ring), while pill/txt/draw_button take logical coordinates.
+    const int W = 348;
     // Swap hover/pressed to the quick panel's own input state while reusing
     // the shared button painter.
     const Key saved_hover = hover_;
@@ -3551,7 +3590,7 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
         const bool installed = st.installed.installed;
         const bool row_hover = quick_hover_ == Key{ Action::NavApp, i };
         if (row_hover)
-            pill(c, 10, y, w - 10, y + 46, 10, style_hover_card(theme_), kNoEdge);
+            pill(c, 10, y, W - 10, y + 46, 10, style_hover_card(theme_), kNoEdge);
         icons_.draw(c, AppIcons::app_resource(i), S(22), S(y + 10), S(24), installed);
 
         txt(c, fonts_.body_strong, info.name, 56, y + 5, 244, y + 21, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
@@ -3588,10 +3627,10 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
         std::wstring text = job_status_.empty() ? (batch_active_ ? L"Working\u2026" : L"Preparing\u2026") : job_status_;
         if (job_percent_ >= 0)
             text += L"  " + std::to_wstring(job_percent_) + L"%";
-        txt(c, fonts_.small, text, 14, 310, w - 14, 330, DT_LEFT | DT_END_ELLIPSIS, theme_.accent);
+        txt(c, fonts_.small, text, 14, 310, W - 14, 330, DT_LEFT | DT_END_ELLIPSIS, theme_.accent);
     }
     const int footer_top = has_job ? 336 : 312;
-    draw_button(c, 12, footer_top, w - 24, 34, L"Open LightSuite", ButtonStyle::Secondary, Key{ Action::PanelOpenMain, 0 },
+    draw_button(c, 12, footer_top, W - 24, 34, L"Open LightSuite", ButtonStyle::Secondary, Key{ Action::PanelOpenMain, 0 },
                 false);
 
     hover_ = saved_hover;
@@ -3615,7 +3654,8 @@ void MainWindow::show_startup_splash()
     const int y = work.top + ((work.bottom - work.top) - sh) / 2;
     splash_apps_ = startup_wait_;
     startup_tick_ = GetTickCount();
-    splash_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kSplashClass, L"LightSuite", WS_POPUP, x, y,
+    splash_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, splash_class(),
+                                   core::suite_identity(platform::suite_dev_mode()).quick_title, WS_POPUP, x, y,
                                    sw, sh, nullptr, nullptr, instance_, this);
     if (!splash_hwnd_) {
         // No splash available: show the window right away and let the live

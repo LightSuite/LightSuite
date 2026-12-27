@@ -50,3 +50,16 @@ Custom-painted only: `Canvas` (32-bit DIB + anti-aliased shapes), DirectWrite gr
 - Hover subtle fills (`style_hover_*`), pressed stronger; disabled neutral blend + dimmed text; primary accent + `on_accent`; danger `theme_.bad`. Destructive confirmations inline (`Are you sure?` + Yes/No), never modal message boxes.
 - Cursor `IDC_HAND` only over valid hots (not over sliders). Dragging a slider shows the drag value (command-on-release rule: `AGENTS.md`).
 - Visual gate: phase rules in `AGENTS.md` + canonical QA contract in the QA skill; capture affected pages with `PrintWindow`+`PW_RENDERFULLCONTENT`; inspect Home, each app page, Settings and the quick panel (`--quick`) in both light and dark themes where possible — alignment, spacing, clipped text, hierarchy, icon lit/grey states, hover/disabled buttons. Phase 1 never launches/clicks in the live session.
+
+## Windowless render gate (tests only)
+
+`build\LightSuiteRender.exe --render build\qa\renders [home|app|settings|quick|splash]` (`scripts\build.ps1` step 6 builds it; source `src\tests\render_main.cpp` unity-includes the real `src\ui\main_window.cpp`) paints the production paint code with fake in-memory state: no window is created and no install/process/network/version query runs (only the Windows theme/accent registry read; settings shows a fake harness-local data-dir path, never the real %LOCALAPPDATA%). Each variant runs in a child process at light/dark x 96/144 DPI, with a DirectWrite text probe and a blank-image check that fail loudly when glyphs are absent. Rule: every visual change is reviewed this way — open every affected PNG in `build\qa\renders\` (gitignored) — before it is called done. PNG renders are lossless-compressed; pixel assertions are against decoded pixels.
+
+## Windowless flow harness (tests only)
+
+`build\LightSuiteRender.exe --flows build\qa\flows` drives the real hit-test and action handlers (`find_hot`/`find_quick_hot`, `activate`/`quick_activate`, inline confirms, job-done handler) with fake in-memory platform/LightLink state at light/dark x 96/144 DPI (no window, no OS input, no jobs/network/registry/shell): covers sidebar/Home nav, hero primary batches, card actions per state, app pages open/close/install/update/uninstall + confirms, replica controls and slider release commands, Settings toggles/start mode/per-app overrides, quick panel rows/actions/footer, tray click hits, job/notice strip and empty/offline/long edges. Output: one `ASSERT <flow>.<id> PASS|FAIL <detail>` line per assertion and one PNG per step — review the affected PNGs in `build\qa\flows\`. Parts a windowless harness cannot drive (window/message loop, modal tray menu, quick-panel placement/capture, splash, async release worker, notice dismiss timer, Esc key, live DPI/theme) are printed as `FLOW_NOT_COVERED`, never counted as PASS.
+
+
+## Coverage inventory
+
+Every window/page/dialog/button/menu/shortcut listed from code with its status (probado / falla / no cubrible / pendiente) and code/harness reference: `docs\qa-coverage.md`. Keep it updated when a control or harness item is added; it is a reference map, not a per-iteration ritual.

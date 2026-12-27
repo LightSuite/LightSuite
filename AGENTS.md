@@ -58,3 +58,7 @@ Toolchain: MinGW-w64 g++/windres on PATH (WinLibs), no MSVC/third-party libs. Ve
 - `skills\lightsuite-qa\SKILL.md` — LightSuite-specific cases under the canonical elevated-QA contract.
 - `skills\lightsuite-release\SKILL.md` — release checklist (hygiene, packaging, tag/workflow).
 - `docs\plan.md` — pending work only; `docs\history\plan-executed.md` — shipped history; `docs\memory.md` handoff index.
+
+## DEV sandbox
+
+`build\LightSuite-DEV.exe` (or `--dev`) isolates `LightSuite-DEV` data/mutex/AUMID/classes and `(DEV)` captions (`src\core\identity.h`); walls (`suite_can_mutate`) refuse jobs/downloads/network, launch/close/terminate, shell/Run writes, LightLink read/send, app enumeration; fail-closed before data. Parent-only minimized launch. Tests: `build\LightSuiteRender.exe --flows build\qa\flows` | `--render build\qa\renders` (UI skill).

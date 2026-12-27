@@ -238,6 +238,10 @@ std::wstring format_ntstatus(LONG status) {
 bool http_get_text(const std::wstring& url, std::string& out, std::wstring& error) {
     out.clear();
     error.clear();
+    if (!suite_can_mutate()) {
+        error = L"DEV build: network is disabled.";
+        return false;
+    }
     WinHttpHandles h;
     DWORD status = 0;
     if (!http_open_get(h, url, error, status)) return false;
@@ -276,6 +280,10 @@ bool http_download_file(const std::wstring& url, const std::wstring& path,
                         std::wstring& error, bool& was_canceled) {
     was_canceled = false;
     error.clear();
+    if (!suite_can_mutate()) {
+        error = L"DEV build: downloads are disabled.";
+        return false;
+    }
     if (path.empty()) {
         error = L"No download path was provided.";
         return false;

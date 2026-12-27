@@ -349,6 +349,10 @@ JobResult uninstall_setup(const core::AppInfo& app, const InstalledInfo& info,
 JobResult install_release(const core::AppInfo& app, const core::ReleaseAsset& asset,
                           JobCallbacks callbacks) {
     JobResult result;
+    if (platform::suite_dev_mode()) {
+        result.message = L"DEV build: install/update is disabled.";
+        return result;
+    }
     std::wstring download_path;
     try {
         std::wstring local_name = file_name(asset.name);
@@ -434,6 +438,10 @@ JobResult install_release(const core::AppInfo& app, const core::ReleaseAsset& as
 JobResult uninstall_app(const core::AppInfo& app, const InstalledInfo& info,
                         JobCallbacks callbacks) {
     JobResult result;
+    if (platform::suite_dev_mode()) {
+        result.message = L"DEV build: uninstall is disabled.";
+        return result;
+    }
     try {
         if (info.portable) {
             return uninstall_portable(app, info, callbacks, result);
