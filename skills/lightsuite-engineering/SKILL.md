@@ -5,57 +5,34 @@ description: Work on LightSuite's Win32 hub, LightLink bus, app install/uninstal
 
 # LightSuite Engineering
 
-## Key Files
+Module map, commands and install-safety invariants: repo `AGENTS.md` (canonical). This skill owns shared state and behavior contracts only.
 
-- `src\main.cpp` - `wWinMain`: PerMonitorV2 DPI, COM, DirectWrite init, single-instance mutex `Local\LightSuite.SingleInstance`, CLI flags (`--minimized`, `--quick`, `--page=...`, `--quit`, `--version`), second-instance forwarding (`WM_APP_SHOW`, `WM_APP_QUIT_REQUEST`).
-- `src\core\` (pure logic, unit-tested):
-  - `catalog.*` - the 5 app records (key, name, repo, exe, Uninstall key, copy, setup/uninstall args, launch_args), version parsing/comparison, release JSON parsing, asset selection (setup exe preferred, portable win64 zip fallback, `.sha256` sidecar), `Settings` (`start_with_windows`, `check_updates_on_start`, `start_mode` = Silent | Minimized | Off, default Off), `binary_has_switch` (narrow/wide switch literal scan).
-  - `json.*` - small strict JSON parser for release payloads.
-  - `lightlink.*` - shared file bus: state `%LOCALAPPDATA%\LightSuite\link\state\<key>.state`, command mailboxes `cmd\<key>\*.cmd`, `ll_ensure_tree` skips drive/share roots. Vendored into the five app repos; keep C/C++ compatible.
-- `src\platform\`:
-  - `platform.cpp` - known folders/path helpers, settings INI, HKCU Run autostart, release cache, `launch_app` (show existing or launch + foreground), `launch_app_background` (`--minimized`/tray when caps 2 else `--silent`; `app_background_caps` scans the installed exe for switch literals, never version numbers), `app_instance_running` (LightMonitor uses `Local\LightMonitor.UI` mutex because its `--service` helper outlives the UI), `app_window_visible` / `app_minimize_window` / `app_window_iconic` / `app_iconify_window` / `app_hide_window` / `app_request_show` / `close_app`, `create_shortcut` (arguments included from `app.launch_args`), `terminate_app`, `shell_open*`.
-  - `http.cpp` - WinHTTP GET (GitHub API, `User-Agent: LightSuite`) and streaming download with progress + cancel.
-  - `installed.cpp` - read-only detection: HKLM/HKCU Uninstall keys (64/32-bit), DisplayVersion/InstallLocation/DisplayIcon/QuietUninstallString, fallback `%LOCALAPPDATA%\Programs\<name>\<exe>`, file version resource, running check.
-  - `jobs.cpp` - `install_release`: download to `downloads\`, verify `.sha256` (BCrypt), run setup elevated (`runas`, hidden) or extract portable zip with `%SystemRoot%\System32\tar.exe` into `%LOCALAPPDATA%\Programs\<name>` + Desktop/Start Menu shortcuts carrying `app.launch_args`; `uninstall_app`; never runs unverified assets.
-- `src\ui\`:
-  - `theme.*`, `text.*`, `gfx.*`, `widgets.*`, `ui_style.h`, `fonts.h` - shared Light visual layer (system light/dark + accent, grayscale DirectWrite, off-screen 32-bit Canvas).
-  - `icons.*` - embedded app icons (101 suite, 201..205 apps), desaturated/dimmed when not installed.
-  - `main_window.*` - everything visible: main window (960x640 logical, sidebar 84 px), pages, tray icon/menu, compact quick panel (348 px), startup splash (420x156), hit testing.
-- `src\setup\setup.cpp` + `resources\LightSuiteSetup.rc` + `src\setup\setup.manifest` - self-contained installer/uninstaller cloned from the sibling Light apps: asInvoker, elevates on Install/Uninstall with `--auto`, installs to `%ProgramFiles%\LightSuite` (`LightSuite.exe` + `Uninstall.exe`), Desktop/Start Menu `LightSuite.lnk`, HKLM `Uninstall\LightSuite` ARP entry, closes running LightSuite via `WM_APP_QUIT_REQUEST`, launches unelevated on Finish when checked; unattended flags `--unattended [--dir] [--no-system] [--no-shortcuts] [--no-launch] [--remove-data]`; uninstall runs from a temp copy and removes the `LightSuite` HKCU Run value.
-- `scripts\build.bat` / `build.ps1 [-SkipTests]` - MinGW g++/windres; builds `build\LightSuite.exe`, `build\LightSuiteSetup.exe` (embeds the exe as RCDATA 501), `build\LightSuite-tests.exe`, runs core and LightLink tests (`TEST_OK`, `LIGHTLINK_TEST_OK`, `BUILD_OK`).
-- `scripts\release-local.ps1 [-BackupDir]` - build + test + package `dist\LightSuite-v<ver>-win64.zip` + `.sha256` and `dist\LightSuite-v<ver>-win64-setup.exe` + `.sha256`.
-- `.github\workflows\ci.yml` / `release.yml` - CI on main; tag `v*` validates `LIGHTSUITE_VERSION_ANSI`, builds/packages, attests provenance and publishes the GitHub release.
+## Shared state (enumerate before editing shared infrastructure)
 
-## Behavior Contracts
+- LightLink files: state `%LOCALAPPDATA%\LightSuite\link\state\<key>.state` (atomic rename, header `version/app/pid/updated` + `key=value`), mailboxes `cmd\<key>\*.cmd` drained in timestamp order on the UI thread; unknown commands ignored. `ll_ensure_tree` skips drive/share roots; keep `lightlink.*` valid C and C++ (vendored unchanged into the five app repos) and compile `lightlink.c` with gcc (`build\lightlink.o`).
+- Settings: `settings.ini` in `%LOCALAPPDATA%\LightSuite` (`start_with_windows`, `check_updates_on_start`, `start_mode`, per-app `start_<app>` overrides, -1 = Auto via `core::effective_start_mode`); release cache `cache\release_<repo>.json`; downloads under `downloads\`.
+- UI/job runtime: hots cache (rebuild on every state/page change), tray/quick-panel/splash visibility, `silent_running_`, `window_visible`, `minimize_phase_`, cached background caps, single-job engine. Context-zoom method: canonical global/workspace rules; LightSuite levels — N0 pixel/message · N1 widget/action · N2 page/pipeline · N3 global state (settings, LightLink files, tray/panel, jobs) · N4 OS/shell/installers/UAC.
 
-- Single source of version: `src\app_version.h` (`LIGHTSUITE_VERSION_*`).
-- Hub never requires admin; only the app's official setup/uninstaller runs elevated via `runas`.
-- Start mode (`start_mode`, default `Off`): Off = launcher only; Silent = tray only (no taskbar button); Minimized = tray + taskbar button (window minimized to taskbar). Both launch `--minimized`/tray when supported (else `--silent`); Minimized iconifies in place via the startup sweep (`app_iconify_window`, never shows/activates), Silent hides visible/iconic windows back to the tray in place (`app_hide_window`, terminate+relaunch only as fallback). Mode switches never restart running apps and never flash windows; switching reuses the startup splash as feedback. Per-app overrides in Settings (`Auto | Silent | Minimized | Off` per app, `start_<app>` keys, `core::effective_start_mode`) win over the global mode for that app in every consumer (startup sweep, poll_links auto-start, conversions).
-- Open always surfaces the app: running instance gets LightLink `show_window` then window enumeration/foreground fallback; closed instance launches with `app.launch_args` (`--window` for LightMonitor) and foreground. While an app has a visible main window the header/card/quick-panel action shows `Close` (`WM_CLOSE`, apps hide to tray) instead of `Open`.
-- Tray: legacy single-click delayed by `GetDoubleClickTime()` toggles only the quick panel (never opens or hides the main window); double-click opens only the main window; right-click native menu (Open, Check for updates, Quit). `show_main` hides the quick panel first.
-- Never write another app's config/presets; live controls go through LightLink commands; owner app is the only writer.
-- Sliders send their command on mouse release; while dragging the UI shows the drag value and the next state poll settles it.
-- Home cards use `CardOpen`; sidebar uses `NavApp` (never merge hover states).
-- Fixed logical window 960x640, no scrollbars; rebuild hots on every state/page change; keep the 4/8/12/16 spacing scale and text hierarchy from sibling repos.
-- Single job at a time; navigation and cancel stay available while a job runs; mutating actions disabled; quitting refused while busy.
+## LightLink protocol (hub <-> apps; keep in sync with `..\stress-harness\APPS-MAP.md` — relative to this repo's root, i.e. the `windows_tools` workspace root — and each app's own docs)
 
-## Portability and Hygiene
+| App | State fields | Commands |
+|---|---|---|
+| `apo` | `enabled`, `preset`, `dirty`, `limiter`, `gr_db`, `preset_index`, `preset_count`, `auto_clip`, `recording`, `recording_paused`, `recording_seconds`, `preamp_x100`, `bass_gain_x100`, `bass_freq`, `visible` | `preset_next`, `preset_prev`, `preset_set`, `toggle_eq`, `toggle_limiter`, `toggle_auto_clip`, `record_toggle`, `record_pause_toggle`, `show_window`, `preamp_set` (arg dB x100), `bass_gain_set` (arg dB x100), `bass_freq_set` (arg Hz), `discard_changes`, `refresh` |
+| `apm` | `paused`, `overlay`, `click_through`, `box`, `session`, `apm`, `fps`, `keys`, `clicks`, `cpu_temp_deci`, `gpu_temp_deci` (tenths °C, -1 unavailable), `sensor_state` (0 unsupported, 1 PawnIO ready, 2 fallback, 3 not installed), `session_seconds`, `elevated`, `visible` | `toggle_overlay`, `toggle_click_through`, `toggle_box`, `toggle_pause`, `end_session`, `show_window`, `refresh`, `run_admin`, `install_sensor` |
+| `monitor` | `monitor`, `brightness`, `contrast`, `preset`, `input`, `software`, `count`, `visible` | `brightness_set`, `contrast_set`, `preset_next`, `input_next`, `refresh`, `show_window` |
+| `music` | `playing`, `paused`, `track`, `artist`, `position`, `duration`, `volume`, `queue_count`, `shuffle`, `repeat`, `log_volume`, `replaygain_enabled`, `visible` | `play_pause`, `next`, `prev`, `stop`, `volume_set`, `seek`, `toggle_shuffle`, `toggle_repeat`, `toggle_log_volume`, `toggle_replaygain`, `show_window` |
+| `cleaner` | `busy`, `status`, `last_clean`, `schedule`, `next_clean`, `visible`, `boost_mem_pct`, `boost_temp_bytes` | `refresh`, `show_window`, `analyze` (non-destructive scan only), `boost` |
 
-- No hardcoded user paths, drive letters, user names or machine config in code/docs/scripts. Resolve everything via `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, `%SystemRoot%`, shell known folders and `HKCU`/`HKLM`.
-- Network only for GitHub release metadata/downloads; verify `.sha256` before running any asset.
-- Installer/uninstaller must work for any user: `FOLDERID_Programs`, `FOLDERID_Desktop`, `FOLDERID_ProgramFiles` (fallback `C:\Program Files` only if the known folder fails).
-- Tests must isolate their state: LightLink tests point `LOCALAPPDATA` at a unique `%TEMP%` sandbox and clean it up; never write into the real user LightLink folder from tests.
+Panel actions with no field/command yet (e.g. Music Rescan) stay out until the protocol grows them.
 
-## Context Zoom
+## Behavior contracts
 
-Method: condensed Context zoom in this repo's `AGENTS.md` (Portable agent rules) governs; an optional user-level fuller method may expand it when present. Do not fork the method here.
-LightSuite delta only — shared state to enumerate before editing: LightLink bus, settings serialization, hots cache, tray/quick-panel visibility state, background caps detection, job engine. Re-check mode flags (`silent_running_`, `window_visible`, `minimize_phase_`), cached caps, panel visibility/hidden timestamps.
-Local levels: N0 pixel/message · N1 widget/action · N2 page/pipeline · N3 global state (settings, LightLink files, tray/panel, jobs) · N4 OS/shell/installers/UAC.
-Regression lesson: tray click closing the main window was a fix in `show_quick_panel` fighting a symptom; the real contract is "tray click only toggles the quick panel, never touches the main window".
-
-## Build and Verify
-
-- `cmd /c scripts\build.bat` -> `TEST_OK <n> checks`, `LIGHTLINK_TEST_OK <n> checks`, `BUILD_OK`.
-- While iterating use `scripts\build.ps1 -SkipTests`; run the full `build.bat` once before delivery/release.
-- Never kill a running LightSuite/app just to unblock a build from an agent session; report the locked output if that happens.
-- Live UI flows are verified by the user; agents stay within unit tests, static review and sandboxed installer flags.
+- Start mode (`start_mode`, default `Off`): `Off` = launcher only; `Silent` = tray only (no taskbar button); `Minimized` = tray + taskbar button. Background launch prefers `--minimized`/`--tray` (caps bit 2), falls back to `--silent` (bit 1), detected by scanning the installed exe for switch literals (`platform::app_background_caps` / `core::binary_has_switch`, never version numbers); apps with no caps stay closed. Per-app overrides win everywhere the mode is consumed (startup sweep, `poll_links` auto-start, conversions).
+- Mode switches apply in place without restarting apps or flashing windows: `Silent` hides visible/iconic windows back to tray (`app_hide_window`; terminate+relaunch only as fallback, e.g. elevated), `Minimized` iconifies in place (`app_iconify_window` sweep never shows/activates); `Off` leaves running apps alone. Startup/mode-change splash (`LightSuite.Splash`) shows until all launched apps are LightLink-live or timeout; click skips.
+- `Open` surfaces the same process, never a second one: `show_window` via LightLink first, then enumeration/restore/foreground fallback (`AllowSetForegroundWindow` issued so elevated apps can foreground); closed apps launch with `app.launch_args` (`--window` LightMonitor). LightMonitor running state = UI mutex `Local\LightMonitor.UI` (its hidden `--service` helper outlives the UI), not process name alone. While `AppState::window_visible` (poll per UI skill Measures, also true minimized) the primary action is `Close` (`WM_CLOSE`, hides to tray).
+- Keepalive: `main_window::poll_links` (re)starts background apps once per not-running spell only (running check via `platform::app_instance_running`; each app keeps its single-instance mutex, never a second process); `Open` then sends `show_window` via LightLink and the app unsilences to its normal visible behavior.
+- Tray (legacy packing for all Light apps: no `NIM_SETVERSION`, event in `LOWORD(lParam)`): single click (delayed by `GetDoubleClickTime()`) only toggles the quick panel — never opens/hides the main window; double-click opens only the main window; right-click menu Open / Check for updates / Quit. `show_main` hides the quick panel first; `force_foreground` (AttachThreadInput/SwitchToThisWindow fallback) raises the panel. Close hides to tray.
+- Jobs: `install_release` downloads to `downloads\`, runs setup elevated (`runas`, `app.setup_args`, hidden, waits exit code) or extracts the portable zip with `%SystemRoot%\System32\tar.exe`; verification/uninstall semantics per `AGENTS.md` safety invariants. Blocking work runs on worker threads.
+- Installer: asInvoker, elevates on Install/Uninstall with `--auto`, ARP entry with DisplayIcon/UninstallString/QuietUninstallString/EstimatedSize, Finish-launch unelevated when checked (details in `AGENTS.md`).
+- Portability: no hardcoded user paths/drive letters/names in code/docs/scripts; resolve via known folders, `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, `%SystemRoot%`, HKCU/HKLM. Installer uses `FOLDERID_Programs`/`FOLDERID_Desktop`/`FOLDERID_ProgramFiles` (fallback `C:\Program Files` only if the known folder fails). Network only for GitHub release metadata/downloads.
+- Tests isolate state: LightLink tests point `LOCALAPPDATA` at a unique `%TEMP%` sandbox and clean it up; never write the real user LightLink folder from tests.
