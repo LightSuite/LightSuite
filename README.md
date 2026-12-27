@@ -47,6 +47,9 @@ Run `LightSuite.exe` (`--minimized` tray-only, `--quick` opens with the tray pan
   <img src="docs/screenshots/main-window.png" alt="LightSuite home" width="340">
   <img src="docs/screenshots/quick-panel.png" alt="LightSuite tray quick panel" width="300">
 </p>
+<p align="center">
+  <img src="docs/screenshots/suite-collage.png" alt="The Light family: LightAPM, LightAPO, LightMonitor, LightCleaner, LightMusic and LightSuite" width="950">
+</p>
 
 ## Compatibility
 
