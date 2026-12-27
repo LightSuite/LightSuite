@@ -1,4 +1,5 @@
 #include "core/catalog.h"
+#include "core/identity.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -484,6 +485,76 @@ void test_format_bytes() {
     CHECK(format_bytes(1024LL * 1024 * 1024 * 1024) == std::wstring(L"1024 GB"));
 }
 
+void test_identity() {
+    auto has = [](const std::wstring& text, const wchar_t* needle) {
+        return text.find(needle) != std::wstring::npos;
+    };
+
+    // Production (no DEV flag / no -DEV. exe name): every identity value is
+    // identical to the historical one and carries no DEV marker.
+    const SuiteIdentity prod = suite_identity(false);
+    CHECK(std::wstring(prod.data_dir_name) == std::wstring(L"LightSuite"));
+    CHECK(std::wstring(prod.mutex_name) == std::wstring(L"Local\\LightSuite.SingleInstance"));
+    CHECK(std::wstring(prod.aumid) == std::wstring(L"LightSuite.LightSuite"));
+    CHECK(std::wstring(prod.main_class) == std::wstring(L"LightSuite.MainWindow"));
+    CHECK(std::wstring(prod.quick_class) == std::wstring(L"LightSuite.QuickPanel"));
+    CHECK(std::wstring(prod.splash_class) == std::wstring(L"LightSuite.Splash"));
+    CHECK(std::wstring(prod.quick_title) == std::wstring(L"LightSuite"));
+    CHECK(std::wstring(prod.tray_tip_base) == std::wstring(L"LightSuite"));
+    CHECK(prod.window_title == std::wstring(L"LightSuite v" LIGHTSUITE_VERSION_WIDE));
+    CHECK(prod.version_label == std::wstring(L"LightSuite v" LIGHTSUITE_VERSION_WIDE));
+    CHECK(!has(prod.window_title, L"DEV") && !has(std::wstring(prod.data_dir_name), L"-DEV"));
+    CHECK(!has(std::wstring(prod.mutex_name), L"-DEV") && !has(std::wstring(prod.aumid), L"-DEV"));
+    CHECK(!has(std::wstring(prod.main_class), L"-DEV") && !has(std::wstring(prod.quick_class), L"-DEV") &&
+          !has(std::wstring(prod.splash_class), L"-DEV"));
+
+    // DEV sandbox: isolated folders/ids/classes, "(DEV)" on every caption.
+    const SuiteIdentity dev = suite_identity(true);
+    CHECK(std::wstring(dev.data_dir_name) == std::wstring(L"LightSuite-DEV"));
+    CHECK(std::wstring(dev.data_dir_name) != std::wstring(prod.data_dir_name));
+    CHECK(has(std::wstring(dev.data_dir_name), L"-DEV"));
+    CHECK(std::wstring(dev.mutex_name) == std::wstring(L"Local\\LightSuite-DEV.SingleInstance"));
+    CHECK(has(std::wstring(dev.mutex_name), L"LightSuite-DEV") &&
+          std::wstring(dev.mutex_name) != std::wstring(prod.mutex_name));
+    CHECK(std::wstring(dev.aumid) == std::wstring(L"LightSuite.LightSuite-DEV"));
+    CHECK(has(std::wstring(dev.aumid), L"-DEV") && std::wstring(dev.aumid) != std::wstring(prod.aumid));
+    CHECK(std::wstring(dev.main_class) == std::wstring(L"LightSuite-DEV.MainWindow"));
+    CHECK(std::wstring(dev.quick_class) == std::wstring(L"LightSuite-DEV.QuickPanel"));
+    CHECK(std::wstring(dev.splash_class) == std::wstring(L"LightSuite-DEV.Splash"));
+    CHECK(has(std::wstring(dev.main_class), L"-DEV") && has(std::wstring(dev.quick_class), L"-DEV") &&
+          has(std::wstring(dev.splash_class), L"-DEV"));
+    CHECK(std::wstring(dev.main_class) != std::wstring(prod.main_class) &&
+          std::wstring(dev.quick_class) != std::wstring(prod.quick_class) &&
+          std::wstring(dev.splash_class) != std::wstring(prod.splash_class));
+    CHECK(std::wstring(dev.quick_title) == std::wstring(L"LightSuite (DEV)"));
+    CHECK(std::wstring(dev.tray_tip_base) == std::wstring(L"LightSuite (DEV)"));
+    CHECK(dev.window_title == std::wstring(L"LightSuite v" LIGHTSUITE_VERSION_WIDE L" (DEV)"));
+    CHECK(dev.version_label == std::wstring(L"LightSuite v" LIGHTSUITE_VERSION_WIDE L" (DEV)"));
+    CHECK(has(dev.window_title, L"(DEV)") && has(dev.version_label, L"(DEV)"));
+    CHECK(dev.window_title != prod.window_title && dev.version_label != prod.version_label);
+
+    // Exe-name detection: any case, only the "-DEV." marker counts.
+    CHECK(exe_name_is_dev(L"C:\\Apps\\LightSuite-DEV.exe"));
+    CHECK(exe_name_is_dev(L"c:\\apps\\lightsuite-dev.EXE"));
+    CHECK(exe_name_is_dev(L"LightSuite-DEV.exe"));
+    CHECK(!exe_name_is_dev(L"LightSuite.exe"));
+    CHECK(!exe_name_is_dev(L"C:\\dev\\LightSuite.exe"));
+    CHECK(!exe_name_is_dev(L"LightSuite-DEV"));
+    CHECK(!exe_name_is_dev(L""));
+    CHECK(!exe_name_is_dev(L"C:\\Apps\\LightSuite-Developer.exe"));
+
+    // Fail-closed DEV data-folder predicate: absolute ...\LightSuite-DEV only.
+    CHECK(dev_data_dir_is_isolated(L"C:\\Users\\x\\AppData\\Local\\LightSuite-DEV"));
+    CHECK(dev_data_dir_is_isolated(L"\\\\server\\share\\LightSuite-DEV"));
+    CHECK(!dev_data_dir_is_isolated(L"C:\\Users\\x\\AppData\\Local\\LightSuite"));
+    CHECK(!dev_data_dir_is_isolated(L"LightSuite-DEV"));
+    CHECK(!dev_data_dir_is_isolated(L""));
+    CHECK(!dev_data_dir_is_isolated(L"C:\\LightSuite-DEV\\nested"));
+    CHECK(!dev_data_dir_is_isolated(L"relative\\LightSuite-DEV"));
+    CHECK(!dev_data_dir_is_isolated(L"C:\\LightSuite-DEV.bak"));
+    CHECK(!dev_data_dir_is_isolated(L"C:\\LightSuite-DEVX\\LightSuite-DEVX"));
+}
+
 } // namespace
 
 int main() {
@@ -493,6 +564,7 @@ int main() {
     test_assets();
     test_settings();
     test_format_bytes();
+    test_identity();
 
     if (g_failures != 0) {
         std::printf("TEST_FAIL %d of %d checks failed\n", g_failures, g_checks);

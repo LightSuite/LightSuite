@@ -1,0 +1,2444 @@
+// Windowless PNG render harness (tests executable only, never built into
+// LightSuite.exe): paints the real MainWindow code (unity-included below)
+// with fake in-memory state into PNG files. No window is created, no
+// install/process/network query runs, and MainWindow's constructor (which
+// reads settings/autostart) is never called -- members are placement-new'd
+// zeroed and filled with fakes. The only registry reads are load_theme's
+// Windows theme/accent (forced light/dark via theme_mode 1/2). This TU maps
+// platform::suite_data_dir to a fake path below so paint_settings never
+// displays the real %LOCALAPPDATA% path; production path resolution is
+// untouched.
+// Each variant runs in a child process (self re-exec) so the DirectWrite
+// font/layout caches, the Canvas thread cache and icon caches never leak
+// across DPI/theme.
+#include <array>
+#include <atomic>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+#include <windows.h>
+#include <shellapi.h>
+#include <gdiplus.h>
+
+// Harness-only fake data folder + fake platform boundary: rename the
+// declaration/use in this TU (main_window.cpp is unity-included here, while
+// platform.cpp is a separate linked TU) so paint_settings shows a fixed fake
+// path and every platform/LightLink call made by the real handlers/actions
+// lands in the in-memory fakes below. Nothing in --render or --flows can
+// touch the user's %LOCALAPPDATA%, registry, network, processes or shell.
+#define private public
+#include "../ui/main_window.h"
+#undef private
+
+namespace fakes {
+struct App {
+    bool installed = false;
+    bool running = false;
+    bool window_visible = false;
+    bool portable = false;
+    int caps = 0;
+    std::wstring version;
+    std::wstring install_dir;
+    std::wstring exe_path;
+    std::wstring latest_version;
+};
+struct State {
+    std::array<App, 5> apps{};
+    std::vector<std::wstring> link_sent;     // "key:cmd" or "key:cmd:arg"
+    std::vector<std::wstring> shell_opened;  // "open:<path>" / "url:<url>"
+    int launch_calls = 0;
+    int close_calls = 0;
+    int terminate_calls = 0;
+    int hide_calls = 0;
+    int iconify_calls = 0;
+    int background_launch_calls = 0;
+    int autostart_calls = 0;
+    bool autostart_value = false;
+    int save_settings_calls = 0;
+    core::Settings saved_settings{};
+    bool launch_ok = true;
+    bool close_ok = true;
+    bool autostart_ok = true;
+    bool job_ok = true;
+    bool job_canceled = false;
+    std::wstring job_message;
+    void reset() { *this = State{}; }
+};
+inline State& state()
+{
+    static State s;
+    return s;
+}
+} // namespace fakes
+
+int fake_lightlink_read_state(const char* key, LightLinkState* out);
+int fake_lightlink_send_command(const char* key, const char* cmd, const char* arg);
+BOOL fake_invalidate_rect(HWND hwnd, const RECT* rect, BOOL erase);
+
+namespace platform {
+std::wstring fake_render_data_dir();
+core::Settings fake_load_settings();
+bool fake_autostart_enabled();
+InstalledInfo fake_detect_installed(const core::AppInfo& app);
+std::vector<AppRuntimeState> fake_apps_runtime_states();
+int fake_app_background_caps(const core::AppInfo& app, const InstalledInfo& info);
+bool fake_launch_app(const core::AppInfo& app, const InstalledInfo& info);
+bool fake_launch_app_background(const core::AppInfo& app, const InstalledInfo& info);
+bool fake_close_app(const core::AppInfo& app);
+bool fake_terminate_app(const core::AppInfo& app);
+bool fake_app_hide_window(const core::AppInfo& app);
+bool fake_app_iconify_window(const core::AppInfo& app);
+bool fake_app_window_iconic(const core::AppInfo& app);
+bool fake_shell_open(const std::wstring& path);
+bool fake_shell_open_url(const std::wstring& url);
+bool fake_set_autostart(bool enabled);
+bool fake_save_settings(const core::Settings& settings);
+bool fake_read_release_cache(const std::wstring& repo, int max_age_seconds, std::string& out);
+void fake_write_release_cache(const std::wstring& repo, const std::string& json);
+bool fake_http_get_text(const std::wstring& url, std::string& out, std::wstring& error);
+JobResult fake_install_release(const core::AppInfo& app, const core::ReleaseAsset& asset, JobCallbacks callbacks);
+JobResult fake_uninstall_app(const core::AppInfo& app, const InstalledInfo& info, JobCallbacks callbacks);
+} // namespace platform
+
+#define suite_data_dir fake_render_data_dir
+#define load_settings fake_load_settings
+#define autostart_enabled fake_autostart_enabled
+#define detect_installed fake_detect_installed
+#define apps_runtime_states fake_apps_runtime_states
+#define app_background_caps fake_app_background_caps
+#define launch_app fake_launch_app
+#define launch_app_background fake_launch_app_background
+#define close_app fake_close_app
+#define terminate_app fake_terminate_app
+#define app_hide_window fake_app_hide_window
+#define app_iconify_window fake_app_iconify_window
+#define app_window_iconic fake_app_window_iconic
+#define shell_open fake_shell_open
+#define shell_open_url fake_shell_open_url
+#define set_autostart fake_set_autostart
+#define save_settings fake_save_settings
+#define read_release_cache fake_read_release_cache
+#define write_release_cache fake_write_release_cache
+#define http_get_text fake_http_get_text
+#define install_release fake_install_release
+#define uninstall_app fake_uninstall_app
+#define lightlink_read_state fake_lightlink_read_state
+#define lightlink_send_command fake_lightlink_send_command
+#define InvalidateRect fake_invalidate_rect
+#include "../ui/main_window.cpp"
+#undef InvalidateRect
+#undef suite_data_dir
+#undef load_settings
+#undef autostart_enabled
+#undef detect_installed
+#undef apps_runtime_states
+#undef app_background_caps
+#undef launch_app
+#undef launch_app_background
+#undef close_app
+#undef terminate_app
+#undef app_hide_window
+#undef app_iconify_window
+#undef app_window_iconic
+#undef shell_open
+#undef shell_open_url
+#undef set_autostart
+#undef save_settings
+#undef read_release_cache
+#undef write_release_cache
+#undef http_get_text
+#undef install_release
+#undef uninstall_app
+#undef lightlink_read_state
+#undef lightlink_send_command
+
+BOOL fake_invalidate_rect(HWND hwnd, const RECT* rect, BOOL erase)
+{
+    // Windowless harness: there is no HWND to invalidate (never touch the desktop).
+    (void)hwnd;
+    (void)rect;
+    (void)erase;
+    return TRUE;
+}
+
+int fake_lightlink_read_state(const char* key, LightLinkState* out)
+{
+    (void)key;
+    (void)out;
+    return 0; // never read the user's real LightLink mailbox/state files
+}
+
+int fake_lightlink_send_command(const char* key, const char* cmd, const char* arg)
+{
+    // Narrow command strings are ASCII; widen so the recorded text stays
+    // comparable with the expected wide constants in the flows.
+    std::wstring k, c, a;
+    for (const char* p = key; p && *p; ++p) k.push_back(static_cast<wchar_t>(*p));
+    for (const char* p = cmd; p && *p; ++p) c.push_back(static_cast<wchar_t>(*p));
+    for (const char* p = arg; p && *p; ++p) a.push_back(static_cast<wchar_t>(*p));
+    const std::wstring line = k + L":" + c + (arg && *arg ? L":" + a : L"");
+    fakes::state().link_sent.push_back(line);
+    return 1;
+}
+
+namespace platform {
+std::wstring fake_render_data_dir()
+{
+    return L"C:\\Fake\\LightSuiteRender\\data";
+}
+core::Settings fake_load_settings() { return core::Settings{}; }
+bool fake_autostart_enabled() { return fakes::state().autostart_value; }
+InstalledInfo fake_detect_installed(const core::AppInfo& app)
+{
+    InstalledInfo info;
+    const fakes::App& fa = fakes::state().apps[static_cast<size_t>(app.id)];
+    info.installed = fa.installed;
+    info.portable = fa.portable;
+    info.running = fa.running;
+    info.version = fa.version;
+    info.install_dir = fa.install_dir;
+    info.exe_path = fa.exe_path;
+    return info;
+}
+std::vector<AppRuntimeState> fake_apps_runtime_states()
+{
+    std::vector<AppRuntimeState> out(static_cast<size_t>(core::app_count()));
+    for (int i = 0; i < core::app_count(); ++i) {
+        out[static_cast<size_t>(i)].running = fakes::state().apps[static_cast<size_t>(i)].running;
+        out[static_cast<size_t>(i)].window_visible =
+            fakes::state().apps[static_cast<size_t>(i)].window_visible;
+    }
+    return out;
+}
+int fake_app_background_caps(const core::AppInfo& app, const InstalledInfo&)
+{
+    return fakes::state().apps[static_cast<size_t>(app.id)].caps;
+}
+bool fake_launch_app(const core::AppInfo& app, const InstalledInfo&)
+{
+    fakes::State& s = fakes::state();
+    s.launch_calls++;
+    if (!s.launch_ok)
+        return false;
+    s.apps[static_cast<size_t>(app.id)].running = true;
+    return true;
+}
+bool fake_launch_app_background(const core::AppInfo& app, const InstalledInfo&)
+{
+    fakes::State& s = fakes::state();
+    s.background_launch_calls++;
+    s.apps[static_cast<size_t>(app.id)].running = true;
+    return s.launch_ok;
+}
+bool fake_close_app(const core::AppInfo& app)
+{
+    fakes::State& s = fakes::state();
+    s.close_calls++;
+    if (!s.close_ok)
+        return false;
+    s.apps[static_cast<size_t>(app.id)].window_visible = false;
+    return true;
+}
+bool fake_terminate_app(const core::AppInfo& app)
+{
+    fakes::State& s = fakes::state();
+    s.terminate_calls++;
+    s.apps[static_cast<size_t>(app.id)].running = false;
+    s.apps[static_cast<size_t>(app.id)].window_visible = false;
+    return true;
+}
+bool fake_app_hide_window(const core::AppInfo& app)
+{
+    fakes::State& s = fakes::state();
+    s.hide_calls++;
+    s.apps[static_cast<size_t>(app.id)].window_visible = false;
+    return true;
+}
+bool fake_app_iconify_window(const core::AppInfo& app)
+{
+    fakes::state().iconify_calls++;
+    (void)app;
+    return true;
+}
+bool fake_app_window_iconic(const core::AppInfo&) { return false; }
+bool fake_shell_open(const std::wstring& path)
+{
+    fakes::state().shell_opened.push_back(L"open:" + path);
+    return true;
+}
+bool fake_shell_open_url(const std::wstring& url)
+{
+    fakes::state().shell_opened.push_back(L"url:" + url);
+    return true;
+}
+bool fake_set_autostart(bool enabled)
+{
+    fakes::State& s = fakes::state();
+    s.autostart_calls++;
+    if (!s.autostart_ok)
+        return false; // injected failure: Run value left unchanged
+    s.autostart_value = enabled;
+    return true; // prod behavior under fake state: Run key is never touched
+}
+bool fake_save_settings(const core::Settings& settings)
+{
+    fakes::State& s = fakes::state();
+    s.save_settings_calls++;
+    s.saved_settings = settings;
+    return true;
+}
+bool fake_read_release_cache(const std::wstring& repo, int max_age_seconds, std::string& out)
+{
+    (void)repo;
+    (void)max_age_seconds;
+    out.clear();
+    return false;
+}
+void fake_write_release_cache(const std::wstring& repo, const std::string& json)
+{
+    (void)repo;
+    (void)json;
+}
+bool fake_http_get_text(const std::wstring& url, std::string& out, std::wstring& error)
+{
+    (void)url;
+    out.clear();
+    error = L"Fake network disabled in harness.";
+    return false;
+}
+JobResult fake_install_release(const core::AppInfo& app, const core::ReleaseAsset& asset,
+                               JobCallbacks callbacks)
+{
+    JobResult r;
+    fakes::State& s = fakes::state();
+    if (callbacks.progress)
+        callbacks.progress(L"Downloading " + asset.name, 42);
+    if (!s.job_ok) {
+        r.ok = false;
+        r.canceled = s.job_canceled;
+        r.message = s.job_message.empty() ? L"Fake job failed." : s.job_message;
+        return r;
+    }
+    fakes::App& fa = s.apps[static_cast<size_t>(app.id)];
+    fa.installed = true;
+    if (!fa.latest_version.empty())
+        fa.version = fa.latest_version;
+    r.ok = true;
+    return r;
+}
+JobResult fake_uninstall_app(const core::AppInfo& app, const InstalledInfo& info,
+                             JobCallbacks callbacks)
+{
+    (void)info;
+    JobResult r;
+    fakes::State& s = fakes::state();
+    if (callbacks.progress)
+        callbacks.progress(L"Uninstalling " + std::wstring(app.name) + L"...", -1);
+    if (!s.job_ok) {
+        r.ok = false;
+        r.message = s.job_message.empty() ? L"Fake uninstall failed." : s.job_message;
+        return r;
+    }
+    fakes::App& fa = s.apps[static_cast<size_t>(app.id)];
+    fa = fakes::App{};
+    r.ok = true;
+    return r;
+}
+} // namespace platform
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <initializer_list>
+#include <unordered_set>
+
+namespace {
+
+struct ScreenCase {
+    const wchar_t* screen;
+    const wchar_t* name;
+};
+
+alignas(MainWindow) unsigned char g_storage[sizeof(MainWindow)];
+MainWindow* g_win = nullptr;
+ULONG_PTR g_gdiplus_token = 0;
+
+template <typename T>
+void place_new(T* p)
+{
+    new (p) T();
+}
+
+void set_installed(int idx, const wchar_t* version, bool running, bool window_visible)
+{
+    auto& st = g_win->apps_[static_cast<size_t>(idx)];
+    st.installed.installed = true;
+    st.installed.portable = false;
+    st.installed.running = running;
+    st.installed.version = version;
+    st.installed.install_dir = std::wstring(L"C:\\Fake\\LightSuiteRender\\") + core::app_at(idx).name;
+    st.installed.exe_path = st.installed.install_dir + L"\\" + core::app_at(idx).exe_name;
+    st.window_visible = window_visible;
+}
+
+void set_release(int idx, const wchar_t* installed_ver, const wchar_t* latest_ver, long long asset_size)
+{
+    auto& st = g_win->apps_[static_cast<size_t>(idx)];
+    st.release_ok = true;
+    st.release_error = false;
+    st.release.tag = std::wstring(L"v") + latest_ver;
+    st.release.valid = true;
+    core::parse_version(latest_ver, st.release.version);
+    core::ReleaseAsset asset;
+    asset.name = std::wstring(core::app_at(idx).name) + L"-v" + latest_ver + L"-win64-setup.exe";
+    asset.url = L"https://example.invalid/fake";
+    asset.size = asset_size;
+    st.release.assets.clear();
+    st.release.assets.push_back(asset);
+    fakes::state().apps[static_cast<size_t>(idx)].latest_version = latest_ver;
+    (void)installed_ver;
+}
+
+void link_begin(int idx)
+{
+    auto& st = g_win->apps_[static_cast<size_t>(idx)];
+    st.link.linked = true;
+    lightlink_state_clear(&st.link.state);
+}
+
+void link_int(int idx, const char* key, long long value)
+{
+    lightlink_state_set_int(&g_win->apps_[static_cast<size_t>(idx)].link.state, key, value);
+}
+
+void link_str(int idx, const char* key, const char* value)
+{
+    lightlink_state_set(&g_win->apps_[static_cast<size_t>(idx)].link.state, key, value);
+}
+
+void reset_state()
+{
+    auto& w = *g_win;
+    for (auto& app : w.apps_)
+        app = MainWindow::AppState{};
+    w.page_ = MainWindow::Page::Home;
+    w.page_app_ = 0;
+    w.confirm_uninstall_ = false;
+    w.confirm_mon_reset_ = false;
+    w.confirm_apm_reset_ = false;
+    w.confirm_apo_discard_ = false;
+    w.confirm_cleaner_boost_ = false;
+    w.checking_ = false;
+    w.job_active_ = false;
+    w.batch_active_ = false;
+    w.job_type_ = MainWindow::JobType::None;
+    w.job_status_.clear();
+    w.job_percent_ = -1;
+    w.job_cancel_.store(false);
+    w.notice_.clear();
+    w.notice_error_ = false;
+    w.notice_visible_ = false;
+    w.settings_ = core::Settings{};
+    w.settings_.start_with_windows = true;
+    w.settings_.check_updates_on_start = false;
+    w.settings_.start_mode = core::StartMode::Minimized;
+    w.settings_.app_start_mode[0] = -1; // Auto
+    w.settings_.app_start_mode[1] = 0;  // Silent
+    w.settings_.app_start_mode[2] = 1;  // Minimized
+    w.settings_.app_start_mode[3] = 2;  // Off
+    w.settings_.app_start_mode[4] = -1; // Auto
+    w.splash_apps_.fill(false);
+    w.startup_wait_.fill(false);
+    w.hover_ = MainWindow::Key{};
+    w.pressed_ = MainWindow::Key{};
+    w.quick_hover_ = MainWindow::Key{};
+    w.quick_pressed_ = MainWindow::Key{};
+    w.drag_slider_ = -1;
+    w.cached_controls_app_ = -1;
+    w.cached_controls_ = MainWindow::CtrlLayout{};
+    w.quick_visible_ = false;
+    w.tray_click_pending_ = false;
+    w.tray_last_dblclick_tick_ = 0;
+    w.job_index_ = -1;
+    w.job_was_update_ = false;
+    w.job_queue_.clear();
+    w.batch_updating_ = false;
+    w.batch_total_ = 0;
+    w.batch_done_ = 0;
+    w.auto_silent_tried_.fill(false);
+    w.background_caps_.fill(0);
+    w.silent_running_.fill(false);
+    w.minimize_phase_.fill(0);
+    w.pressed_ = MainWindow::Key{};
+    w.in_size_move_ = false;
+}
+
+void fake_install(int idx, const wchar_t* version, bool running, bool window_visible, int caps = 2);
+
+void base_mixed()
+{
+    // APM installed+running (window open), APO installed idle with an update,
+    // Monitor installed+running hidden, Music/Cleaner not installed (releases ready).
+    set_installed(0, L"1.4.2", true, true);
+    fake_install(0, L"1.4.2", true, true);
+    set_installed(1, L"2.0.1", false, false);
+    fake_install(1, L"2.0.1", false, false);
+    set_installed(2, L"0.9.0", true, false);
+    fake_install(2, L"0.9.0", true, false);
+    set_release(0, L"1.4.2", L"1.4.2", 4200000);
+    set_release(1, L"2.0.1", L"2.1.0", 9800000);
+    set_release(2, L"0.9.0", L"0.9.0", 3100000);
+    set_release(3, L"", L"1.7.3", 5600000);
+    set_release(4, L"", L"0.4.0", 2900000);
+}
+
+bool apply_case(const wchar_t* screen, const wchar_t* name)
+{
+    reset_state();
+    auto& w = *g_win;
+
+    if (wcscmp(screen, L"home") == 0) {
+        if (wcscmp(name, L"normal") == 0) {
+            base_mixed();
+        } else if (wcscmp(name, L"empty") == 0) {
+            // Nothing installed, no release data: hero offers "Retry check".
+        } else if (wcscmp(name, L"updates") == 0) {
+            for (int i = 0; i < 5; ++i) {
+                set_installed(i, L"1.0.0", i == 0, i == 0);
+                set_release(i, L"1.0.0", i < 2 ? L"1.1.0" : L"1.0.0", 5000000);
+            }
+        } else if (wcscmp(name, L"checking") == 0) {
+            set_installed(0, L"1.4.2", true, false);
+            w.checking_ = true;
+        } else if (wcscmp(name, L"progress") == 0) {
+            base_mixed();
+            w.job_active_ = true;
+            w.job_type_ = MainWindow::JobType::Install;
+            w.job_status_ = L"Downloading LightCleaner v0.4.0...";
+            w.job_percent_ = 42;
+        } else if (wcscmp(name, L"progress-extreme") == 0) {
+            base_mixed();
+            w.job_active_ = true;
+            w.job_type_ = MainWindow::JobType::Install;
+            w.job_status_ = L"Downloading LightAPO v2.1.0...";
+            w.job_percent_ = 100;
+        } else if (wcscmp(name, L"progress-indeterminate") == 0) {
+            base_mixed();
+            w.job_active_ = true;
+            w.job_type_ = MainWindow::JobType::Uninstall;
+            w.job_status_ = L"Uninstalling LightAPO...";
+            w.job_percent_ = -1;
+        } else if (wcscmp(name, L"error") == 0) {
+            base_mixed();
+            w.notice_ = L"Could not check for updates. Check your connection and try again.";
+            w.notice_error_ = true;
+            w.notice_visible_ = true;
+        } else if (wcscmp(name, L"long") == 0) {
+            set_installed(0, L"12.345.6789", true, true);
+            set_release(0, L"12.345.6789", L"13.0.0", 123456789);
+            set_installed(1, L"2026.12.27.1", false, false);
+            set_release(1, L"2026.12.27.1", L"2027.1.1.9999", 987654321);
+            set_release(2, L"", L"0.9.0", 3100000);
+            w.notice_ = L"Installed LightAPM v12.345.6789 and updated LightAPO successfully.";
+            w.notice_error_ = false;
+            w.notice_visible_ = true;
+        } else {
+            return false;
+        }
+        w.recompute_update_flags();
+        w.rebuild_hot();
+        return true;
+    }
+
+    if (wcscmp(screen, L"app") == 0) {
+        if (wcscmp(name, L"apm-linked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 0;
+            set_installed(0, L"1.4.2", true, true);
+            set_release(0, L"1.4.2", L"1.4.2", 4200000);
+            link_begin(0);
+            link_int(0, "apm", 8421);
+            link_int(0, "session", 1);
+            link_int(0, "paused", 0);
+            link_int(0, "overlay", 1);
+            link_int(0, "session_seconds", 754);
+            link_int(0, "keys", 12345);
+            link_int(0, "clicks", 6789);
+            link_int(0, "cpu_temp_deci", 575);
+            link_int(0, "gpu_temp_deci", -1);
+            link_int(0, "sensor_state", 1);
+            link_int(0, "elevated", 0);
+        } else if (wcscmp(name, L"apo-linked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 1;
+            set_installed(1, L"2.0.1", true, true);
+            set_release(1, L"2.0.1", L"2.1.0", 9800000);
+            link_begin(1);
+            link_int(1, "enabled", 1);
+            link_str(1, "preset", "Gaming");
+            link_int(1, "preset_count", 4);
+            link_int(1, "preset_index", 1);
+            link_int(1, "dirty", 1);
+            link_int(1, "auto_clip", 1);
+            link_int(1, "recording", 1);
+            link_int(1, "recording_paused", 1);
+            link_int(1, "preamp_x100", -625);
+            link_int(1, "bass_gain_x100", 1250);
+            link_int(1, "bass_freq", 80);
+        } else if (wcscmp(name, L"monitor-linked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 2;
+            set_installed(2, L"0.9.0", true, false);
+            set_release(2, L"0.9.0", L"0.9.0", 3100000);
+            link_begin(2);
+            link_str(2, "monitor", "DELL U2724DE (DisplayPort)");
+            link_int(2, "brightness", 0);   // extreme low
+            link_int(2, "contrast", 100);   // extreme high
+        } else if (wcscmp(name, L"music-linked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 3;
+            set_installed(3, L"1.7.3", true, true);
+            set_release(3, L"1.7.3", L"1.7.3", 5600000);
+            link_begin(3);
+            link_int(3, "playing", 1);
+            link_int(3, "paused", 0);
+            link_str(3, "track", "A Very Long Track Title That Far Exceeds The Now Playing Card Width 2026");
+            link_str(3, "artist", "Fake Artist With A Long Name For Ellipsis Testing Purposes");
+            link_int(3, "position", 3723);
+            link_int(3, "duration", 7541);
+            link_int(3, "volume", 65);
+            link_int(3, "log_volume", 1);
+            link_int(3, "replaygain_enabled", 0);
+        } else if (wcscmp(name, L"cleaner-linked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 4;
+            set_installed(4, L"0.4.0", true, false);
+            set_release(4, L"0.4.0", L"0.4.0", 2900000);
+            link_begin(4);
+            link_int(4, "busy", 0);
+            link_str(4, "status", "Ready");
+            link_int(4, "boost_mem_pct", 87);
+            link_int(4, "boost_temp_bytes", 4294967296LL);
+        } else if (wcscmp(name, L"notinstalled") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 2;
+            set_release(2, L"", L"0.9.0", 3100000);
+        } else if (wcscmp(name, L"confirm-uninstall") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 1;
+            set_installed(1, L"2.0.1", false, false);
+            set_release(1, L"2.0.1", L"2.0.1", 9800000);
+            w.confirm_uninstall_ = true;
+        } else if (wcscmp(name, L"error") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 0;
+            set_installed(0, L"1.4.2", false, false);
+            // release_ok stays false and checking_ false: "Could not check" + Retry.
+            w.apps_[0].release_error = true;
+            w.apps_[0].release_message = L"Fake network error";
+        } else if (wcscmp(name, L"long") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 1;
+            set_installed(1, L"2026.12.27.1", true, false);
+            w.apps_[1].installed.install_dir =
+                L"C:\\Fake\\A Very Long Installation Directory Name That Exceeds The Row Width\\LightAPO";
+            set_release(1, L"2026.12.27.1", L"2027.1.1.9999", 987654321);
+        } else if (wcscmp(name, L"confirm-reset") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 2;
+            set_installed(2, L"0.9.0", true, false);
+            set_release(2, L"0.9.0", L"0.9.0", 3100000);
+            link_begin(2);
+            link_str(2, "monitor", "DELL U2724DE");
+            link_int(2, "brightness", 46);
+            link_int(2, "contrast", 50);
+            w.confirm_mon_reset_ = true;
+        } else if (wcscmp(name, L"confirm-apm-reset") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 0;
+            set_installed(0, L"1.4.2", true, true);
+            set_release(0, L"1.4.2", L"1.4.2", 4200000);
+            link_begin(0);
+            link_int(0, "apm", 8421);
+            link_int(0, "session", 1);
+            link_int(0, "overlay", 1);
+            link_int(0, "session_seconds", 754);
+            link_int(0, "keys", 12345);
+            link_int(0, "clicks", 6789);
+            link_int(0, "cpu_temp_deci", 575);
+            link_int(0, "gpu_temp_deci", -1);
+            link_int(0, "sensor_state", 1);
+            link_int(0, "elevated", 0);
+            w.confirm_apm_reset_ = true;
+        } else if (wcscmp(name, L"apm-install-pill") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 0;
+            set_installed(0, L"1.4.2", true, false);
+            set_release(0, L"1.4.2", L"1.4.2", 4200000);
+            link_begin(0);
+            link_int(0, "apm", 0);
+            link_int(0, "session", 0);
+            link_int(0, "overlay", 0);
+            link_int(0, "keys", 0);
+            link_int(0, "clicks", 0);
+            link_int(0, "cpu_temp_deci", -1);
+            link_int(0, "gpu_temp_deci", -1);
+            link_int(0, "sensor_state", 3);
+            link_int(0, "elevated", 0);
+        } else if (wcscmp(name, L"confirm-apo-discard") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 1;
+            set_installed(1, L"2.0.1", true, true);
+            set_release(1, L"2.0.1", L"2.1.0", 9800000);
+            link_begin(1);
+            link_int(1, "enabled", 1);
+            link_str(1, "preset", "Gaming");
+            link_int(1, "preset_count", 4);
+            link_int(1, "preset_index", 1);
+            link_int(1, "dirty", 1);
+            link_int(1, "auto_clip", 1);
+            link_int(1, "recording", 0);
+            link_int(1, "recording_paused", 0);
+            link_int(1, "preamp_x100", -625);
+            link_int(1, "bass_gain_x100", 1250);
+            link_int(1, "bass_freq", 80);
+            w.confirm_apo_discard_ = true;
+        } else if (wcscmp(name, L"apo-unlinked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 1;
+            set_installed(1, L"2.0.1", true, false);
+            set_release(1, L"2.0.1", L"2.1.0", 9800000);
+        } else if (wcscmp(name, L"confirm-cleaner-boost") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 4;
+            set_installed(4, L"0.4.0", true, false);
+            set_release(4, L"0.4.0", L"0.4.0", 2900000);
+            link_begin(4);
+            link_int(4, "busy", 0);
+            link_str(4, "status", "Ready");
+            link_int(4, "boost_mem_pct", 87);
+            link_int(4, "boost_temp_bytes", 4294967296LL);
+            w.confirm_cleaner_boost_ = true;
+        } else if (wcscmp(name, L"cleaner-busy") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 4;
+            set_installed(4, L"0.4.0", true, false);
+            set_release(4, L"0.4.0", L"0.4.0", 2900000);
+            link_begin(4);
+            link_int(4, "busy", 1);
+            link_str(4, "status", "Cleaning temporary files...");
+            link_int(4, "boost_mem_pct", 87);
+            link_int(4, "boost_temp_bytes", 4294967296LL);
+        } else if (wcscmp(name, L"music-unlinked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 3;
+            set_installed(3, L"1.7.3", true, false);
+            set_release(3, L"1.7.3", L"1.7.3", 5600000);
+        } else {
+            return false;
+        }
+        w.recompute_update_flags();
+        w.rebuild_hot();
+        return true;
+    }
+
+    if (wcscmp(screen, L"settings") == 0) {
+        if (wcscmp(name, L"normal") != 0)
+            return false;
+        w.page_ = MainWindow::Page::Settings;
+        base_mixed();
+        w.recompute_update_flags();
+        w.rebuild_hot();
+        return true;
+    }
+
+    if (wcscmp(screen, L"quick") == 0) {
+        if (wcscmp(name, L"normal") == 0) {
+            base_mixed();
+        } else if (wcscmp(name, L"progress") == 0) {
+            base_mixed();
+            w.job_active_ = true;
+            w.job_type_ = MainWindow::JobType::Install;
+            w.job_status_ = L"Downloading LightCleaner v0.4.0...";
+            w.job_percent_ = 100;
+        } else if (wcscmp(name, L"empty") == 0) {
+            // Nothing installed, no releases: header refresh glyph only.
+        } else {
+            return false;
+        }
+        w.recompute_update_flags();
+        return true;
+    }
+
+    if (wcscmp(screen, L"splash") == 0) {
+        if (wcscmp(name, L"normal") != 0)
+            return false;
+        w.splash_apps_ = { true, true, true, false, false };
+        w.startup_wait_ = { false, true, false, false, false };
+        return true;
+    }
+
+    return false;
+}
+
+int screen_w(const wchar_t* screen)
+{
+    const int scale = g_win->S(1);
+    (void)scale;
+    if (wcscmp(screen, L"quick") == 0)
+        return g_win->S(348);
+    if (wcscmp(screen, L"splash") == 0)
+        return g_win->S(420);
+    return g_win->S(960);
+}
+
+int screen_h(const wchar_t* screen)
+{
+    if (wcscmp(screen, L"quick") == 0) {
+        const bool has_job = g_win->job_active_ || g_win->batch_active_;
+        return g_win->S(has_job ? 382 : 358);
+    }
+    if (wcscmp(screen, L"splash") == 0)
+        return g_win->S(156);
+    return g_win->S(640);
+}
+
+void paint_screen(HDC dc, const wchar_t* screen, int w, int h)
+{
+    if (wcscmp(screen, L"quick") == 0) {
+        g_win->paint_quick(dc, w, h, nullptr);
+        return;
+    }
+    if (wcscmp(screen, L"splash") == 0) {
+        g_win->paint_splash(dc, w, h, nullptr);
+        return;
+    }
+    g_win->paint(dc, w, h, nullptr);
+}
+
+// Lossless PNG writer (GDI+ PNG encoder): real DEFLATE compression in a valid
+// PNG, same RGB pixels as the old stored-block writer. Input BGRA, top-down.
+bool write_png_bgra(const std::wstring& path, int w, int h, const uint8_t* bgra, int stride)
+{
+    if (w <= 0 || h <= 0 || !bgra || stride < w * 4)
+        return false;
+    static const bool gdi_ok = [] {
+        Gdiplus::GdiplusStartupInput input;
+        ULONG_PTR token = 0;
+        return Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok;
+    }();
+    if (!gdi_ok)
+        return false;
+    std::vector<uint8_t> argb(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* src = bgra + static_cast<size_t>(y) * stride;
+        uint8_t* dst = argb.data() + static_cast<size_t>(y) * w * 4;
+        for (int x = 0; x < w; ++x) {
+            dst[x * 4 + 0] = src[x * 4 + 0];
+            dst[x * 4 + 1] = src[x * 4 + 1];
+            dst[x * 4 + 2] = src[x * 4 + 2];
+            dst[x * 4 + 3] = 255; // opaque: the old PNG was 24-bit RGB
+        }
+    }
+    Gdiplus::Bitmap bmp(w, h, w * 4, PixelFormat32bppARGB, argb.data());
+    if (bmp.GetLastStatus() != Gdiplus::Ok)
+        return false;
+    static const CLSID png_clsid = { 0x557cf406, 0x1a04, 0x11d3,
+                                     { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+    return bmp.Save(path.c_str(), &png_clsid, nullptr) == Gdiplus::Ok;
+}
+
+struct DibDC {
+    HDC mem = nullptr;
+    HBITMAP dib = nullptr;
+    HGDIOBJ old = nullptr;
+    uint8_t* bits = nullptr;
+    int w = 0;
+    int h = 0;
+    bool create(int width, int height, COLORREF fill)
+    {
+        w = width;
+        h = height;
+        mem = CreateCompatibleDC(nullptr);
+        if (!mem)
+            return false;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0);
+        if (!dib || !bits)
+            return false;
+        old = SelectObject(mem, dib);
+        HBRUSH bg = CreateSolidBrush(fill);
+        RECT rc = { 0, 0, w, h };
+        FillRect(mem, &rc, bg);
+        DeleteObject(bg);
+        return true;
+    }
+    void destroy()
+    {
+        if (mem) {
+            Canvas::release_thread_cache();
+            if (old)
+                SelectObject(mem, old);
+            if (dib)
+                DeleteObject(dib);
+            DeleteDC(mem);
+        }
+        mem = nullptr;
+    }
+    uint32_t at(int x, int y) const
+    {
+        const uint32_t* row = reinterpret_cast<const uint32_t*>(bits) + static_cast<size_t>(y) * w;
+        return row[x];
+    }
+};
+
+bool probe_text_renders()
+{
+    auto& w = *g_win;
+    DibDC d;
+    if (!d.create(w.S(360), w.S(48), w.theme_.bg))
+        return false;
+    Canvas c;
+    if (!c.begin(d.mem, d.w, d.h, w.theme_.bg, w.dpi_))
+        return false;
+    RECT rc = { w.S(4), w.S(4), w.S(356), w.S(44) };
+    c.text(w.fonts_.body, L"LightSuite render probe", rc, DT_LEFT | DT_SINGLELINE, w.theme_.text);
+    c.end(0, 0);
+    const uint32_t bg = d.at(0, 0);
+    size_t changed = 0;
+    for (int y = 0; y < d.h; ++y)
+        for (int x = 0; x < d.w; ++x)
+            if (d.at(x, y) != bg)
+                ++changed;
+    d.destroy();
+    return changed >= 40;
+}
+
+bool init_fake_state(int dark, int dpi)
+{
+    Gdiplus::GdiplusStartupInput input;
+    if (Gdiplus::GdiplusStartup(&g_gdiplus_token, &input, nullptr) != Gdiplus::Ok)
+        return false;
+    if (!text_init()) {
+        std::printf("RENDER_FAIL text_init (DirectWrite)\n");
+        return false;
+    }
+    std::memset(g_storage, 0, sizeof(g_storage));
+    g_win = reinterpret_cast<MainWindow*>(g_storage);
+    auto& w = *g_win;
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    w.instance_ = instance;
+    new (&w.icons_) AppIcons(instance);
+    place_new(&w.fonts_);
+    place_new(&w.apps_);
+    place_new(&w.settings_);
+    place_new(&w.hots_);
+    place_new(&w.quick_hots_);
+    place_new(&w.job_thread_);
+    place_new(&w.job_status_);
+    place_new(&w.job_queue_);
+    place_new(&w.job_cancel_);
+    place_new(&w.job_mutex_);
+    place_new(&w.shared_status_);
+    place_new(&w.shared_outcome_);
+    place_new(&w.notice_);
+    place_new(&w.cached_controls_);
+    w.theme_ = load_theme(dark ? 2 : 1);
+    w.dpi_ = dpi;
+    w.fonts_ = make_suite_fonts(dpi);
+    if (w.fonts_.body.face.empty() || w.fonts_.page_title.face.empty() || w.fonts_.icons.face.empty()) {
+        std::printf("RENDER_FAIL fonts\n");
+        return false;
+    }
+    return true;
+}
+
+int run_one(const std::wstring& out_dir, const wchar_t* screen, const wchar_t* name, int dark, int dpi)
+{
+    if (!init_fake_state(dark, dpi)) {
+        std::printf("RENDER_FAIL init\n");
+        return 1;
+    }
+    if (!probe_text_renders()) {
+        std::printf("RENDER_FAIL text probe: no glyphs drawn (DirectWrite/font init)\n");
+        return 1;
+    }
+    if (!apply_case(screen, name)) {
+        std::printf("RENDER_FAIL unknown case %ls/%ls\n", screen, name);
+        return 1;
+    }
+    const int wpx = screen_w(screen);
+    const int hpx = screen_h(screen);
+    if (wpx <= 0 || hpx <= 0) {
+        std::printf("RENDER_FAIL bad size %ls\n", screen);
+        return 1;
+    }
+    DibDC d;
+    if (!d.create(wpx, hpx, g_win->theme_.bg)) {
+        std::printf("RENDER_FAIL dib\n");
+        return 1;
+    }
+    paint_screen(d.mem, screen, wpx, hpx);
+
+    const uint32_t bg = d.at(0, 0);
+    std::unordered_set<uint32_t> colors;
+    size_t changed = 0;
+    const size_t total = static_cast<size_t>(wpx) * static_cast<size_t>(hpx);
+    for (int y = 0; y < hpx; ++y) {
+        for (int x = 0; x < wpx; ++x) {
+            const uint32_t c = d.at(x, y);
+            colors.insert(c);
+            if (c != bg)
+                ++changed;
+        }
+    }
+    if (colors.size() < 16 || changed * 50 < total) {
+        std::printf("RENDER_FAIL blank/poor image colors=%zu changed=%zu/%zu\n", colors.size(), changed, total);
+        d.destroy();
+        return 1;
+    }
+    const wchar_t* theme_name = dark ? L"dark" : L"light";
+    const std::wstring path = out_dir + L"\\" + screen + L"_" + name + L"_" + theme_name +
+                              (dpi == 144 ? L"-144.png" : L"-96.png");
+    const bool ok = write_png_bgra(path, wpx, hpx, d.bits, wpx * 4);
+    d.destroy();
+    std::printf(ok ? "RENDER_OK %ls\n" : "RENDER_FAIL write %ls\n", path.c_str());
+    return ok ? 0 : 1;
+}
+
+std::wstring quoted(const std::wstring& s)
+{
+    return L"\"" + s + L"\"";
+}
+
+int spawn_one(const wchar_t* screen, const wchar_t* name, int dark, int dpi, const std::wstring& out_dir)
+{
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH))
+        return 1;
+    std::wstring cmd = quoted(exe) + L" --render-one " + quoted(out_dir) + L" " + screen + L" " + name + L" " +
+                       std::to_wstring(dark) + L" " + std::to_wstring(dpi);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        std::printf("RENDER_FAIL spawn %ls/%ls err=%lu\n", screen, name, GetLastError());
+        return 1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0 ? 0 : 1;
+}
+
+const ScreenCase kCases[] = {
+    { L"home", L"normal" },     { L"home", L"empty" },       { L"home", L"updates" },
+    { L"home", L"checking" },   { L"home", L"progress" },    { L"home", L"progress-extreme" },
+    { L"home", L"progress-indeterminate" },                  { L"home", L"error" },
+    { L"home", L"long" },
+    { L"app", L"apm-linked" },  { L"app", L"apo-linked" },   { L"app", L"monitor-linked" },
+    { L"app", L"music-linked" }, { L"app", L"cleaner-linked" }, { L"app", L"notinstalled" },
+    { L"app", L"confirm-uninstall" }, { L"app", L"confirm-reset" }, { L"app", L"error" },
+    { L"app", L"long" },
+    { L"app", L"confirm-apm-reset" }, { L"app", L"apm-install-pill" },
+    { L"app", L"confirm-apo-discard" }, { L"app", L"apo-unlinked" },
+    { L"app", L"confirm-cleaner-boost" }, { L"app", L"cleaner-busy" },
+    { L"app", L"music-unlinked" },
+    { L"settings", L"normal" },
+    { L"quick", L"normal" },    { L"quick", L"progress" },   { L"quick", L"empty" },
+    { L"splash", L"normal" },
+};
+
+int run_all(const std::wstring& out_dir, const wchar_t* only_screen, bool full)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    int failures = 0;
+    int written = 0;
+    // Default = one light-96 pass (fast gate); `all` = full matrix.
+    const int darks = full ? 2 : 1;
+    const int dpis[2] = { 96, 144 };
+    const int n_dpi = full ? 2 : 1;
+    for (const ScreenCase& c : kCases) {
+        if (only_screen && wcscmp(c.screen, only_screen) != 0)
+            continue;
+        for (int dark = 0; dark < darks; ++dark) {
+            for (int di = 0; di < n_dpi; ++di) {
+                if (spawn_one(c.screen, c.name, dark, dpis[di], out_dir) == 0)
+                    ++written;
+                else
+                    ++failures;
+            }
+        }
+    }
+    std::printf("RENDER_DONE written=%d failures=%d\n", written, failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// ------------------------------------------------------------- flow harness --
+// Drives the real hit-test + action handlers (MainWindow::find_hot/find_quick_hot,
+// activate/quick_activate, real list/confirm/job-done handlers) with fake state.
+// Windowless: no HWND, no OS input, no jobs, no network; the platform and
+// LightLink boundaries are the in-memory fakes at the top of this file.
+
+std::wstring g_flow_dir;
+int g_flow_dark = 0;
+int g_flow_dpi = 96;
+int g_flow_pngs = 0;
+int g_flow_pass = 0;
+int g_flow_fail = 0;
+
+const wchar_t* flow_theme()
+{
+    return g_flow_dark ? L"dark" : L"light";
+}
+
+void flow_assert(const wchar_t* flow, const std::wstring& id, bool cond, const std::wstring& detail)
+{
+    if (cond)
+        ++g_flow_pass;
+    else
+        ++g_flow_fail;
+    std::printf("ASSERT %ls.%ls %s %ls\n", flow, id.c_str(), cond ? "PASS" : "FAIL", detail.c_str());
+}
+
+void flow_png(const wchar_t* flow, const wchar_t* step, const wchar_t* screen)
+{
+    const int wpx = screen_w(screen);
+    const int hpx = screen_h(screen);
+    DibDC d;
+    bool ok = false;
+    std::wstring detail = L"ok";
+    if (wpx <= 0 || hpx <= 0 || !d.create(wpx, hpx, g_win->theme_.bg)) {
+        detail = L"dib failed";
+    } else {
+        paint_screen(d.mem, screen, wpx, hpx);
+        const uint32_t bg = d.at(0, 0);
+        std::unordered_set<uint32_t> colors;
+        size_t changed = 0;
+        const size_t total = static_cast<size_t>(wpx) * static_cast<size_t>(hpx);
+        for (int y = 0; y < hpx; ++y) {
+            for (int x = 0; x < wpx; ++x) {
+                const uint32_t c = d.at(x, y);
+                colors.insert(c);
+                if (c != bg)
+                    ++changed;
+            }
+        }
+        if (colors.size() < 16 || changed * 50 < total) {
+            detail = L"blank/poor image";
+        } else {
+            const std::wstring path = g_flow_dir + L"\\" + flow + L"_" + step + L"_" + flow_theme() +
+                                      (g_flow_dpi == 144 ? L"-144.png" : L"-96.png");
+            ok = write_png_bgra(path, wpx, hpx, d.bits, wpx * 4);
+            detail = ok ? path : (L"write failed " + path);
+            if (ok)
+                ++g_flow_pngs;
+        }
+        d.destroy();
+    }
+    flow_assert(flow, std::wstring(L"png.") + step, ok, detail);
+}
+
+void flow_begin()
+{
+    fakes::state().reset();
+    reset_state();
+}
+
+void fake_install(int idx, const wchar_t* version, bool running, bool window_visible, int caps)
+{
+    auto& fa = fakes::state().apps[static_cast<size_t>(idx)];
+    const std::wstring keep_latest = fa.latest_version;
+    fa = fakes::App{};
+    fa.latest_version = keep_latest;
+    fa.installed = true;
+    fa.running = running;
+    fa.window_visible = window_visible;
+    fa.caps = caps;
+    fa.version = version;
+    fa.install_dir = std::wstring(L"C:\\Fake\\LightSuiteRender\\") + core::app_at(idx).name;
+    fa.exe_path = fa.install_dir + L"\\" + core::app_at(idx).exe_name;
+}
+
+void fake_uninstalled(int idx)
+{
+    fakes::state().apps[static_cast<size_t>(idx)] = fakes::App{};
+    g_win->apps_[static_cast<size_t>(idx)].installed = platform::InstalledInfo{};
+    g_win->apps_[static_cast<size_t>(idx)].window_visible = false;
+    g_win->apps_[static_cast<size_t>(idx)].link.linked = false;
+    lightlink_state_clear(&g_win->apps_[static_cast<size_t>(idx)].link.state);
+}
+
+void sync_state()
+{
+    g_win->refresh_installed();
+    for (int i = 0; i < MainWindow::kAppCount; ++i) {
+        const fakes::App& fa = fakes::state().apps[static_cast<size_t>(i)];
+        g_win->apps_[static_cast<size_t>(i)].window_visible = fa.installed && fa.window_visible;
+    }
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+}
+
+void set_window_visible(int idx, bool visible)
+{
+    fakes::state().apps[static_cast<size_t>(idx)].window_visible = visible;
+    g_win->apps_[static_cast<size_t>(idx)].window_visible = visible;
+    g_win->rebuild_hot();
+}
+
+struct HotRect {
+    RECT r{};
+    bool found = false;
+};
+
+HotRect find_hot_rect(MainWindow::Action action, int arg)
+{
+    HotRect out;
+    for (auto it = g_win->hots_.rbegin(); it != g_win->hots_.rend(); ++it) {
+        if (it->action == action && it->arg == arg) {
+            out.r = it->r;
+            out.found = true;
+            break;
+        }
+    }
+    return out;
+}
+
+bool has_hot(MainWindow::Action a, int arg = 0)
+{
+    return find_hot_rect(a, arg).found;
+}
+
+bool click_hot(MainWindow::Action action, int arg, const wchar_t* flow, const std::wstring& id)
+{
+    const HotRect hr = find_hot_rect(action, arg);
+    if (!hr.found) {
+        flow_assert(flow, id + L".hot", false, L"hot not registered");
+        return false;
+    }
+    const int lx = (hr.r.left + hr.r.right) / 2;
+    const int ly = (hr.r.top + hr.r.bottom) / 2;
+    const MainWindow::Key k = g_win->find_hot(g_win->S(lx), g_win->S(ly));
+    const bool hit = (k.action == action && k.arg == arg);
+    flow_assert(flow, id + L".hit", hit, L"find_hot(center) == key");
+    if (!hit)
+        return false;
+    // Mirror WM_LBUTTONDOWN -> WM_LBUTTONUP: same key at press and release.
+    g_win->hover_ = k;
+    g_win->pressed_ = k;
+    const MainWindow::Key up = g_win->find_hot(g_win->S(lx), g_win->S(ly));
+    MainWindow::Hot copy{};
+    bool found = false;
+    for (auto it = g_win->hots_.rbegin(); it != g_win->hots_.rend(); ++it) {
+        if (it->action == k.action && it->arg == k.arg) {
+            copy = *it;
+            found = true;
+            break;
+        }
+    }
+    g_win->pressed_ = MainWindow::Key{};
+    if (found && up == k)
+        g_win->activate(copy);
+    return found && up == k;
+}
+
+HotRect find_quick_rect(MainWindow::Action action, int arg)
+{
+    HotRect out;
+    for (auto it = g_win->quick_hots_.rbegin(); it != g_win->quick_hots_.rend(); ++it) {
+        if (it->action == action && it->arg == arg) {
+            out.r = it->r;
+            out.found = true;
+            break;
+        }
+    }
+    return out;
+}
+
+bool has_quick(MainWindow::Action a, int arg = 0)
+{
+    return find_quick_rect(a, arg).found;
+}
+
+bool click_quick(MainWindow::Action action, int arg, const wchar_t* flow, const std::wstring& id)
+{
+    const HotRect hr = find_quick_rect(action, arg);
+    if (!hr.found) {
+        flow_assert(flow, id + L".hot", false, L"quick hot not registered");
+        return false;
+    }
+    const int lx = (hr.r.left + hr.r.right) / 2;
+    const int ly = (hr.r.top + hr.r.bottom) / 2;
+    const MainWindow::Key k = g_win->find_quick_hot(g_win->S(lx), g_win->S(ly));
+    const bool hit = (k.action == action && k.arg == arg);
+    flow_assert(flow, id + L".hit", hit, L"find_quick_hot(center) == key");
+    if (!hit)
+        return false;
+    MainWindow::Hot copy{};
+    bool found = false;
+    for (auto it = g_win->quick_hots_.rbegin(); it != g_win->quick_hots_.rend(); ++it) {
+        if (it->action == k.action && it->arg == k.arg) {
+            copy = *it;
+            found = true;
+            break;
+        }
+    }
+    if (found)
+        g_win->quick_activate(copy);
+    return found;
+}
+
+bool link_last_is(const std::wstring& expected)
+{
+    const auto& v = fakes::state().link_sent;
+    return !v.empty() && v.back() == expected;
+}
+
+bool link_has_sent(const std::wstring& expected)
+{
+    for (const std::wstring& s : fakes::state().link_sent)
+        if (s == expected)
+            return true;
+    return false;
+}
+
+std::wstring link_int_cmd(const wchar_t* prefix, int value)
+{
+    return std::wstring(prefix) + std::to_wstring(value);
+}
+
+void finish_job()
+{
+    // The fake worker only posts to hwnd_ (null here); call the real
+    // WM_APP_JOB_DONE handler, which joins the worker and applies the outcome.
+    g_win->on_job_done_message();
+}
+
+void print_not_covered()
+{
+    static const wchar_t* const kNotCovered[] = {
+        L"window.create_message_loop (windowless: no HWND, no WM_* dispatch/paint)",
+        L"tray.right_click_menu (modal TrackPopupMenuEx needs HWND)",
+        L"tray.single_click_panel_toggle (SetTimer/WM_TIMER + panel placement/capture)",
+        L"quick.show_hide_placement (SetWindowPos/SetCapture/foreground need HWND)",
+        L"splash.window_and_startup_wait (CreateWindowEx + timer)",
+        L"release_check_worker (async thread posts WM_APP_RELEASE/CHECK_DONE to HWND)",
+        L"notice_auto_dismiss_timer (WM_TIMER 1)",
+        L"keyboard_escape_confirm (WM_KEYDOWN needs HWND message loop)",
+        L"window_theme_dpi_live_change (WM_SETTINGCHANGE/WM_DPICHANGED)",
+        L"real_install_download_uac (walled in DEV; never exercised by harness)",
+    };
+    for (const wchar_t* s : kNotCovered)
+        std::printf("FLOW_NOT_COVERED %ls\n", s);
+}
+
+// -- Home ---------------------------------------------------------------------
+
+void flow_home_nav()
+{
+    const wchar_t* f = L"home_nav";
+    flow_begin();
+    base_mixed();
+    sync_state();
+    flow_assert(f, L"start.home", g_win->page_ == MainWindow::Page::Home, L"starts on Home");
+    flow_assert(f, L"sidebar.hots", has_hot(MainWindow::Action::NavHome) && has_hot(MainWindow::Action::NavSettings) &&
+                                       has_hot(MainWindow::Action::NavApp, 0) && has_hot(MainWindow::Action::NavApp, 4),
+                L"sidebar Home + 5 app icons + Settings");
+    flow_png(f, L"01_home", L"main");
+    click_hot(MainWindow::Action::CardOpen, 1, f, L"card_open_apo");
+    flow_assert(f, L"card.opens_app", g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 1,
+                L"card body opens LightAPO page");
+    flow_assert(f, L"card.distinct_from_action", !has_hot(MainWindow::Action::CardOpen, 1) &&
+                                                    (has_hot(MainWindow::Action::OpenApp, 1) || has_hot(MainWindow::Action::CloseApp, 1)),
+                L"CardOpen never merged with card action");
+    flow_png(f, L"02_app_apo", L"main");
+    click_hot(MainWindow::Action::NavHome, 0, f, L"nav_home");
+    flow_assert(f, L"nav.home", g_win->page_ == MainWindow::Page::Home, L"sidebar Home");
+    click_hot(MainWindow::Action::NavApp, 3, f, L"nav_app_music");
+    flow_assert(f, L"nav.app_icon", g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 3,
+                L"sidebar app icon opens even when installed state varied");
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav_settings");
+    flow_assert(f, L"nav.settings", g_win->page_ == MainWindow::Page::Settings, L"sidebar Settings");
+}
+
+void flow_home_card_actions()
+{
+    const wchar_t* f = L"home_card_actions";
+    flow_begin();
+    fake_install(0, L"1.0.0", true, true);    // Close
+    fake_install(1, L"1.0.0", false, false);  // Open
+    fake_uninstalled(2);                      // Install (release below)
+    fake_install(3, L"1.0.0", false, false);  // Update
+    fake_uninstalled(4);                      // no release -> disabled
+    sync_state();
+    set_release(0, L"1.0.0", L"1.0.0", 1000);
+    set_release(1, L"1.0.0", L"1.0.0", 1000);
+    set_release(2, L"", L"1.0.0", 1000);
+    set_release(3, L"1.0.0", L"1.1.0", 1000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    flow_assert(f, L"cards.enabled", has_hot(MainWindow::Action::CardAction, 0) && has_hot(MainWindow::Action::CardAction, 1) &&
+                                         has_hot(MainWindow::Action::CardAction, 2) && has_hot(MainWindow::Action::CardAction, 3),
+                L"Close/Open/Install/Update cards expose action");
+    flow_assert(f, L"cards.disabled_no_release", !has_hot(MainWindow::Action::CardAction, 4),
+                L"missing release disables card action");
+    click_hot(MainWindow::Action::CardAction, 0, f, L"card_close");
+    flow_assert(f, L"card.close_called", fakes::state().close_calls == 1 && !fakes::state().apps[0].window_visible,
+                L"Close routes to platform close_app");
+    click_hot(MainWindow::Action::CardAction, 1, f, L"card_open");
+    flow_assert(f, L"card.open_called", fakes::state().launch_calls == 1 && fakes::state().apps[1].running,
+                L"Open routes to platform launch_app");
+    click_hot(MainWindow::Action::CardAction, 3, f, L"card_update");
+    flow_assert(f, L"update.job_started", g_win->job_active_ && g_win->job_type_ == MainWindow::JobType::Install,
+                L"Update starts install job");
+    flow_assert(f, L"update.busy_disables_cards", !has_hot(MainWindow::Action::CardAction, 0) &&
+                                                      !has_hot(MainWindow::Action::CardAction, 1),
+                L"busy hides mutating card hots");
+    finish_job();
+    flow_assert(f, L"update.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
+                                         g_win->notice_ == L"1 app updated.",
+                L"notice: 1 app updated.");
+    flow_assert(f, L"update.version", g_win->apps_[3].installed.version == L"1.1.0" && !g_win->apps_[3].update_available,
+                L"installed version refreshed after update");
+    click_hot(MainWindow::Action::CardAction, 2, f, L"card_install");
+    finish_job();
+    flow_assert(f, L"install.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
+                                          g_win->notice_ == L"1 app installed.",
+                L"notice: 1 app installed.");
+    flow_png(f, L"01_after_actions", L"main");
+}
+
+void flow_home_hero_update_all()
+{
+    const wchar_t* f = L"home_hero_update_all";
+    flow_begin();
+    for (int i = 0; i < 5; ++i)
+        fake_install(i, L"1.0.0", false, false);
+    sync_state();
+    for (int i = 0; i < 5; ++i)
+        set_release(i, L"1.0.0", i < 2 ? L"1.1.0" : L"1.0.0", 1000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    bool enabled = false, is_check = false;
+    const std::wstring label = g_win->hero_primary_label(enabled, is_check);
+    flow_assert(f, L"hero.label", label == L"Update all" && enabled && !is_check, L"primary = Update all");
+    flow_assert(f, L"hero.secondary", has_hot(MainWindow::Action::HeroPrimary) && has_hot(MainWindow::Action::CheckUpdates),
+                L"Update all + Check");
+    flow_png(f, L"01_before", L"main");
+    click_hot(MainWindow::Action::HeroPrimary, 0, f, L"hero_click");
+    flow_assert(f, L"batch.started", g_win->batch_active_ && g_win->batch_total_ == 2 && g_win->job_active_,
+                L"batch of 2 updates started");
+    finish_job();
+    flow_assert(f, L"batch.second_queued", g_win->batch_active_ && g_win->batch_done_ == 1 && g_win->job_active_,
+                L"second update starts after first finishes");
+    finish_job();
+    flow_assert(f, L"batch.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
+                                        g_win->notice_ == L"2 apps updated.",
+                L"notice: 2 apps updated.");
+    flow_assert(f, L"batch.versions", g_win->apps_[0].installed.version == L"1.1.0" &&
+                                          g_win->apps_[1].installed.version == L"1.1.0" && !g_win->busy(),
+                L"both apps updated, batch finished");
+    flow_png(f, L"02_after", L"main");
+}
+
+void flow_home_hero_install_missing()
+{
+    const wchar_t* f = L"home_hero_install_missing";
+    flow_begin();
+    for (int i = 0; i < 5; ++i)
+        fake_uninstalled(i);
+    sync_state();
+    for (int i = 0; i < 5; ++i)
+        set_release(i, L"", L"1.0.0", 1000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    bool enabled = false, is_check = false;
+    flow_assert(f, L"hero.label", g_win->hero_primary_label(enabled, is_check) == L"Install missing" && enabled && !is_check,
+                L"primary = Install missing");
+    flow_png(f, L"01_before", L"main");
+    click_hot(MainWindow::Action::HeroPrimary, 0, f, L"hero_click");
+    flow_assert(f, L"batch.started", g_win->batch_active_ && g_win->batch_total_ == 5, L"batch of 5 installs");
+    for (int n = 0; n < 5; ++n)
+        finish_job();
+    flow_assert(f, L"batch.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
+                                        g_win->notice_ == L"5 apps installed.",
+                L"notice: 5 apps installed.");
+    flow_assert(f, L"batch.installed_all", g_win->installed_count() == 5 && !g_win->busy(),
+                L"all 5 installed, batch finished");
+    flow_png(f, L"02_after", L"main");
+}
+
+void flow_home_hero_retry_and_checking()
+{
+    const wchar_t* f = L"home_hero_retry_check";
+    flow_begin();
+    for (int i = 0; i < 5; ++i)
+        fake_uninstalled(i);
+    sync_state();
+    bool enabled = false, is_check = false;
+    flow_assert(f, L"hero.label", g_win->hero_primary_label(enabled, is_check) == L"Retry check" && enabled && is_check,
+                L"empty catalog primary = Retry check");
+    flow_assert(f, L"hero.no_secondary", has_hot(MainWindow::Action::HeroPrimary) && !has_hot(MainWindow::Action::CheckUpdates),
+                L"Retry check has no secondary Check");
+    flow_assert(f, L"cards.no_actions", !has_hot(MainWindow::Action::CardAction, 0) && !has_hot(MainWindow::Action::CardAction, 4) &&
+                                            has_hot(MainWindow::Action::CardOpen, 4),
+                L"cards disabled but still open the page");
+    flow_png(f, L"01_retry_check", L"main");
+    std::printf("FLOW_NOT_COVERED home.hero_retry_click (async check worker needs HWND)\n");
+
+    const wchar_t* f2 = L"home_checking";
+    flow_begin();
+    for (int i = 0; i < 5; ++i)
+        fake_install(i, L"1.0.0", false, false);
+    sync_state();
+    for (int i = 0; i < 5; ++i)
+        set_release(i, L"1.0.0", L"1.0.0", 1000);
+    g_win->recompute_update_flags();
+    g_win->checking_ = true;
+    g_win->rebuild_hot();
+    flow_assert(f2, L"hero.disabled", g_win->hero_primary_label(enabled, is_check) == L"Checking\u2026" && !enabled &&
+                                          !has_hot(MainWindow::Action::HeroPrimary) && !has_hot(MainWindow::Action::CheckUpdates),
+                L"checking disables hero primary + secondary");
+    flow_png(f2, L"01_checking", L"main");
+}
+
+void flow_home_busy()
+{
+    const wchar_t* f = L"home_busy_cancel";
+    flow_begin();
+    base_mixed();
+    sync_state();
+    g_win->job_active_ = true;
+    g_win->job_type_ = MainWindow::JobType::Install;
+    g_win->job_percent_ = 42;
+    g_win->job_status_ = L"Downloading LightCleaner v0.4.0...";
+    g_win->rebuild_hot();
+    flow_assert(f, L"busy.no_mutations", !has_hot(MainWindow::Action::CardAction, 0) && !has_hot(MainWindow::Action::HeroPrimary) &&
+                                             !has_hot(MainWindow::Action::CheckUpdates),
+                L"busy hides card/hero/check handles");
+    flow_assert(f, L"busy.nav_kept", has_hot(MainWindow::Action::NavApp, 2) && has_hot(MainWindow::Action::CancelJob),
+                L"navigation + Cancel stay available");
+    flow_png(f, L"01_busy_home", L"main");
+    click_hot(MainWindow::Action::NavApp, 2, f, L"busy_nav");
+    flow_assert(f, L"busy.nav_works", g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 2,
+                L"navigation works while busy");
+    click_hot(MainWindow::Action::CancelJob, 0, f, L"cancel");
+    flow_assert(f, L"cancel.flag", g_win->job_cancel_.load(), L"Cancel sets job_cancel_");
+}
+
+// -- App pages ----------------------------------------------------------------
+
+void flow_app_lifecycle()
+{
+    const wchar_t* f = L"app_lifecycle";
+    flow_begin();
+    fake_install(1, L"2.0.1", false, false); // LightAPO installed, idle
+    sync_state();
+    set_release(1, L"2.0.1", L"2.0.1", 9800000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 1, f, L"open_page");
+    flow_assert(f, L"header.open_hot", has_hot(MainWindow::Action::OpenApp, 1), L"header action Open");
+    click_hot(MainWindow::Action::OpenApp, 1, f, L"open_app");
+    flow_assert(f, L"open.launched", fakes::state().launch_calls == 1, L"Open -> launch_app");
+    set_window_visible(1, true);
+    flow_assert(f, L"header.close_hot", has_hot(MainWindow::Action::CloseApp, 1) && !has_hot(MainWindow::Action::OpenApp, 1),
+                L"visible window swaps header to Close");
+    click_hot(MainWindow::Action::CloseApp, 1, f, L"close_app");
+    flow_assert(f, L"close.called", fakes::state().close_calls == 1, L"Close -> close_app");
+    set_window_visible(1, false);
+    click_hot(MainWindow::Action::OpenFolder, 1, f, L"open_folder");
+    flow_assert(f, L"folder.opened", !fakes::state().shell_opened.empty() &&
+                                         fakes::state().shell_opened.back() == L"open:C:\\Fake\\LightSuiteRender\\LightAPO",
+                L"Open folder -> shell_open(install_dir)");
+    click_hot(MainWindow::Action::AskUninstall, 1, f, L"ask_uninstall");
+    flow_assert(f, L"confirm.shown", g_win->confirm_uninstall_ && has_hot(MainWindow::Action::ConfirmUninstall, 1) &&
+                                         has_hot(MainWindow::Action::CancelUninstall, 1),
+                L"inline confirm with Yes/No hots");
+    flow_png(f, L"01_confirm_uninstall", L"main");
+    click_hot(MainWindow::Action::CancelUninstall, 1, f, L"cancel_uninstall");
+    flow_assert(f, L"confirm.cancelled", !g_win->confirm_uninstall_ && !has_hot(MainWindow::Action::ConfirmUninstall, 1),
+                L"Cancel restores AskUninstall");
+    click_hot(MainWindow::Action::AskUninstall, 1, f, L"ask_again");
+    click_hot(MainWindow::Action::ConfirmUninstall, 1, f, L"confirm_uninstall");
+    flow_assert(f, L"job.started", g_win->job_active_ && g_win->job_type_ == MainWindow::JobType::Uninstall,
+                L"Confirm starts uninstall job");
+    finish_job();
+    flow_assert(f, L"uninstall.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
+                                            g_win->notice_ == L"LightAPO was uninstalled.",
+                L"notice: LightAPO was uninstalled.");
+    flow_assert(f, L"uninstall.state", !g_win->apps_[1].installed.installed && !g_win->busy(),
+                L"app state refreshed to not installed");
+    flow_png(f, L"02_after_uninstall", L"main");
+}
+
+void flow_app_install_update()
+{
+    const wchar_t* f = L"app_install_update";
+    flow_begin();
+    fake_uninstalled(1);
+    sync_state();
+    set_release(1, L"", L"2.1.0", 9800000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 1, f, L"open_page");
+    flow_assert(f, L"header.install_hot", has_hot(MainWindow::Action::InstallApp, 1) &&
+                                              !has_hot(MainWindow::Action::OpenApp, 1),
+                L"missing app exposes Install");
+    click_hot(MainWindow::Action::InstallApp, 1, f, L"install");
+    flow_assert(f, L"install.job", g_win->job_active_ && g_win->job_type_ == MainWindow::JobType::Install,
+                L"Install starts install job");
+    finish_job();
+    flow_assert(f, L"install.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
+                                          g_win->notice_ == L"1 app installed.",
+                L"notice: 1 app installed.");
+    flow_assert(f, L"install.state", g_win->apps_[1].installed.installed &&
+                                         g_win->apps_[1].installed.version == L"2.1.0",
+                L"installed state refreshed");
+    // Now seed an available update (installed 2.0.1, latest 2.1.0).
+    fake_install(1, L"2.0.1", false, false);
+    sync_state();
+    flow_assert(f, L"update.available", g_win->apps_[1].update_available && has_hot(MainWindow::Action::UpdateApp, 1),
+                L"Updates row exposes Update");
+    click_hot(MainWindow::Action::UpdateApp, 1, f, L"update");
+    finish_job();
+    flow_assert(f, L"update.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
+                                         g_win->notice_ == L"1 app updated.",
+                L"notice: 1 app updated.");
+    flow_assert(f, L"update.version", g_win->apps_[1].installed.version == L"2.1.0" && !g_win->apps_[1].update_available,
+                L"version refreshed after update");
+    flow_png(f, L"01_after_update", L"main");
+}
+
+void flow_app_rows_edges()
+{
+    const wchar_t* f = L"app_rows_edges";
+    flow_begin();
+    fake_install(0, L"1.0.0", false, false); // installed, release check failed -> Retry
+    fake_install(4, L"1.0.0", false, false); // installed, release check failed -> Retry
+    fake_uninstalled(2);                     // missing with release -> Release button
+    fake_uninstalled(3);                     // missing, no release -> Retry, no header action
+    sync_state();
+    set_release(2, L"", L"0.9.0", 3100000);
+    g_win->apps_[0].release_ok = false;
+    g_win->apps_[0].release_error = true;
+    g_win->apps_[4].release_ok = false;
+    g_win->apps_[4].release_error = true;
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 2, f, L"nav_missing_ready");
+    flow_assert(f, L"release.hot", has_hot(MainWindow::Action::OpenRelease, 2), L"Release row button for missing app");
+    click_hot(MainWindow::Action::OpenRelease, 2, f, L"release_click");
+    flow_assert(f, L"release.opened", !fakes::state().shell_opened.empty() &&
+                                          fakes::state().shell_opened.back() ==
+                                              L"url:https://github.com/LightSuite/LightMonitor/releases/latest",
+                L"Release opens the GitHub releases URL");
+    click_hot(MainWindow::Action::NavApp, 0, f, L"nav_installed_error");
+    flow_assert(f, L"retry.hot", has_hot(MainWindow::Action::CheckUpdates, 0) && !has_hot(MainWindow::Action::UpdateApp, 0) &&
+                                     has_hot(MainWindow::Action::OpenApp, 0),
+                L"installed + failed check shows Retry, keeps Open");
+    flow_png(f, L"01_retry_row", L"main");
+    click_hot(MainWindow::Action::NavApp, 3, f, L"nav_missing_no_release");
+    flow_assert(f, L"missing.no_release", !has_hot(MainWindow::Action::InstallApp, 3) &&
+                                              has_hot(MainWindow::Action::CheckUpdates, 3) &&
+                                              !has_hot(MainWindow::Action::OpenRelease, 3),
+                L"missing without release: Retry only, no Install/Release");
+}
+
+void flow_app_apm_replica()
+{
+    const wchar_t* f = L"app_apm_replica";
+    flow_begin();
+    fake_install(0, L"1.4.2", true, true);
+    sync_state();
+    set_release(0, L"1.4.2", L"1.4.2", 4200000);
+    link_begin(0);
+    link_int(0, "apm", 8421);
+    link_int(0, "session", 1);
+    link_int(0, "paused", 0);
+    link_int(0, "overlay", 1);
+    link_int(0, "session_seconds", 754);
+    link_int(0, "keys", 12345);
+    link_int(0, "clicks", 6789);
+    link_int(0, "cpu_temp_deci", 575);
+    link_int(0, "gpu_temp_deci", -1);
+    link_int(0, "sensor_state", 1);
+    link_int(0, "elevated", 0);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 0, f, L"nav");
+    flow_assert(f, L"replica.visible", has_hot(MainWindow::Action::ApmOverlay, 0) && has_hot(MainWindow::Action::ApmRefresh, 0) &&
+                                           has_hot(MainWindow::Action::ApmRunAdmin, 0) &&
+                                           has_hot(MainWindow::Action::ApmEndSession, 0) &&
+                                           has_hot(MainWindow::Action::OpenApp, 0),
+                L"APM replica hots registered");
+    flow_assert(f, L"header.close", has_hot(MainWindow::Action::CloseApp, 0), L"header Close while window visible");
+    flow_png(f, L"01_linked", L"main");
+    click_hot(MainWindow::Action::ApmOverlay, 0, f, L"overlay");
+    flow_assert(f, L"cmd.overlay", link_last_is(L"apm:toggle_overlay"), L"toggle_overlay sent");
+    click_hot(MainWindow::Action::ApmRefresh, 0, f, L"refresh");
+    flow_assert(f, L"cmd.refresh", link_last_is(L"apm:refresh"), L"refresh sent");
+    click_hot(MainWindow::Action::ApmRunAdmin, 0, f, L"admin");
+    flow_assert(f, L"cmd.admin", link_last_is(L"apm:run_admin"), L"run_admin sent");
+    click_hot(MainWindow::Action::ApmEndSession, 0, f, L"end_session");
+    flow_assert(f, L"confirm.shown", g_win->confirm_apm_reset_ && has_hot(MainWindow::Action::ApmResetYes, 0) &&
+                                         has_hot(MainWindow::Action::ApmResetNo, 0),
+                L"inline Reset session confirm");
+    flow_png(f, L"02_confirm_reset", L"main");
+    click_hot(MainWindow::Action::ApmResetNo, 0, f, L"reset_no");
+    flow_assert(f, L"confirm.no", !g_win->confirm_apm_reset_ && !link_has_sent(L"apm:end_session"),
+                L"No cancels without command");
+    click_hot(MainWindow::Action::ApmEndSession, 0, f, L"end_session_again");
+    click_hot(MainWindow::Action::ApmResetYes, 0, f, L"reset_yes");
+    flow_assert(f, L"confirm.yes", !g_win->confirm_apm_reset_ && link_last_is(L"apm:end_session"),
+                L"Yes clears confirm and sends end_session");
+    const int launches_before = fakes::state().launch_calls;
+    click_hot(MainWindow::Action::OpenApp, 0, f, L"open_row");
+    flow_assert(f, L"open.launch", fakes::state().launch_calls == launches_before + 1, L"Open LightAPM row launches");
+    link_int(0, "sensor_state", 3);
+    g_win->rebuild_hot();
+    flow_assert(f, L"sensor.pill_hot", has_hot(MainWindow::Action::ApmInstallSensor, 0), L"Install sensor pill");
+    click_hot(MainWindow::Action::ApmInstallSensor, 0, f, L"sensor_install");
+    flow_assert(f, L"cmd.sensor", link_last_is(L"apm:install_sensor"), L"install_sensor sent");
+    click_hot(MainWindow::Action::CloseApp, 0, f, L"header_close");
+    flow_assert(f, L"close.called", fakes::state().close_calls == 1, L"header Close -> close_app");
+}
+
+void flow_app_apo_replica()
+{
+    const wchar_t* f = L"app_apo_replica";
+    flow_begin();
+    fake_install(1, L"2.0.1", true, false);
+    sync_state();
+    set_release(1, L"2.0.1", L"2.1.0", 9800000);
+    link_begin(1);
+    link_int(1, "enabled", 1);
+    link_str(1, "preset", "Gaming");
+    link_int(1, "preset_count", 4);
+    link_int(1, "preset_index", 1);
+    link_int(1, "dirty", 1);
+    link_int(1, "auto_clip", 1);
+    link_int(1, "recording", 1);
+    link_int(1, "recording_paused", 1);
+    link_int(1, "preamp_x100", -625);
+    link_int(1, "bass_gain_x100", 1250);
+    link_int(1, "bass_freq", 80);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 1, f, L"nav");
+    flow_assert(f, L"replica.hots", has_hot(MainWindow::Action::ApoToggleEq, 1) && has_hot(MainWindow::Action::ApoPresetPrev, 1) &&
+                                         has_hot(MainWindow::Action::ApoPresetNext, 1) &&
+                                         has_hot(MainWindow::Action::ApoToggleAutoClip, 1) &&
+                                         has_hot(MainWindow::Action::ApoRecord, 1) &&
+                                         has_hot(MainWindow::Action::ApoRecordPause, 1) &&
+                                         has_hot(MainWindow::Action::ApoDiscard, 1) &&
+                                         has_hot(MainWindow::Action::ApoRefresh, 1) &&
+                                         has_hot(MainWindow::Action::OpenApp, 1),
+                L"APO replica hots registered");
+    flow_assert(f, L"sliders.active", g_win->slider_active_[4] && g_win->slider_active_[5] && g_win->slider_active_[6],
+                L"Preamp/Bass gain/Bass freq sliders active");
+    flow_png(f, L"01_linked", L"main");
+    click_hot(MainWindow::Action::ApoToggleEq, 1, f, L"eq");
+    flow_assert(f, L"cmd.eq", link_last_is(L"apo:toggle_eq"), L"toggle_eq");
+    click_hot(MainWindow::Action::ApoPresetPrev, 1, f, L"preset_prev");
+    flow_assert(f, L"cmd.preset_prev", link_last_is(L"apo:preset_prev"), L"preset_prev");
+    click_hot(MainWindow::Action::ApoPresetNext, 1, f, L"preset_next");
+    flow_assert(f, L"cmd.preset_next", link_last_is(L"apo:preset_next"), L"preset_next");
+    click_hot(MainWindow::Action::ApoToggleAutoClip, 1, f, L"auto_clip");
+    flow_assert(f, L"cmd.auto_clip", link_last_is(L"apo:toggle_auto_clip"), L"toggle_auto_clip");
+    click_hot(MainWindow::Action::ApoRecord, 1, f, L"record");
+    flow_assert(f, L"cmd.record", link_last_is(L"apo:record_toggle"), L"record_toggle");
+    click_hot(MainWindow::Action::ApoRecordPause, 1, f, L"record_pause");
+    flow_assert(f, L"cmd.record_pause", link_last_is(L"apo:record_pause_toggle"), L"record_pause_toggle");
+    click_hot(MainWindow::Action::ApoRefresh, 1, f, L"refresh");
+    flow_assert(f, L"cmd.refresh", link_last_is(L"apo:refresh"), L"refresh");
+    click_hot(MainWindow::Action::ApoDiscard, 1, f, L"discard");
+    flow_assert(f, L"confirm.shown", g_win->confirm_apo_discard_ && has_hot(MainWindow::Action::ApoDiscardYes, 1) &&
+                                         has_hot(MainWindow::Action::ApoDiscardNo, 1),
+                L"inline Discard confirm");
+    flow_png(f, L"02_confirm_discard", L"main");
+    click_hot(MainWindow::Action::ApoDiscardNo, 1, f, L"discard_no");
+    flow_assert(f, L"confirm.no", !g_win->confirm_apo_discard_ && !link_has_sent(L"apo:discard_changes"),
+                L"No cancels without command");
+    click_hot(MainWindow::Action::ApoDiscard, 1, f, L"discard_again");
+    click_hot(MainWindow::Action::ApoDiscardYes, 1, f, L"discard_yes");
+    flow_assert(f, L"confirm.yes", !g_win->confirm_apo_discard_ && link_last_is(L"apo:discard_changes"),
+                L"Yes sends discard_changes");
+    // Tone sliders: hit-test the track, drag, command on release with offset.
+    for (int id : { 4, 5, 6 }) {
+        const RECT sr = g_win->slider_rect_[id];
+        const int lx = (sr.left + sr.right) / 2;
+        const int ly = (sr.top + sr.bottom) / 2;
+        const MainWindow::Key k = g_win->find_hot(g_win->S(lx), g_win->S(ly));
+        flow_assert(f, L"slider." + std::to_wstring(id) + L".hit",
+                    k.action == MainWindow::Action::Slider && k.arg == id, L"slider hit-test");
+        g_win->begin_slider_drag(id, lx);
+        const int value = g_win->slider_value_from_x(id, lx);
+        flow_assert(f, L"slider." + std::to_wstring(id) + L".drag",
+                    g_win->drag_slider_ == id && g_win->drag_value_ == value, L"drag value tracked");
+        if (id == 4)
+            flow_png(f, L"03_slider_drag", L"main");
+        g_win->finish_slider_drag();
+        const int arg = id == 4 ? value - 3000 : (id == 5 ? value - 2000 : value + 20);
+        const wchar_t* cmd = id == 4 ? L"apo:preamp_set:" : (id == 5 ? L"apo:bass_gain_set:" : L"apo:bass_freq_set:");
+        flow_assert(f, L"slider." + std::to_wstring(id) + L".cmd", link_last_is(link_int_cmd(cmd, arg)),
+                    L"command on release");
+    }
+    const int before = fakes::state().launch_calls;
+    click_hot(MainWindow::Action::OpenApp, 1, f, L"open_row");
+    flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1, L"Open LightAPO launches");
+}
+
+void flow_app_monitor_replica()
+{
+    const wchar_t* f = L"app_monitor_replica";
+    flow_begin();
+    fake_install(2, L"0.9.0", true, false);
+    sync_state();
+    set_release(2, L"0.9.0", L"0.9.0", 3100000);
+    link_begin(2);
+    link_str(2, "monitor", "DELL U2724DE (DisplayPort)");
+    link_int(2, "brightness", 46);
+    link_int(2, "contrast", 50);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 2, f, L"nav");
+    flow_assert(f, L"replica.hots", has_hot(MainWindow::Action::MonReset, 2) && has_hot(MainWindow::Action::MonRefresh, 2) &&
+                                         has_hot(MainWindow::Action::OpenApp, 2),
+                L"Monitor replica hots registered");
+    flow_png(f, L"01_linked", L"main");
+    click_hot(MainWindow::Action::MonReset, 2, f, L"reset");
+    flow_assert(f, L"confirm.shown", g_win->confirm_mon_reset_ && has_hot(MainWindow::Action::MonResetYes, 2) &&
+                                         has_hot(MainWindow::Action::MonResetNo, 2),
+                L"inline Reset confirm");
+    flow_png(f, L"02_confirm_reset", L"main");
+    click_hot(MainWindow::Action::MonResetNo, 2, f, L"reset_no");
+    flow_assert(f, L"confirm.no", !g_win->confirm_mon_reset_ && !link_has_sent(L"monitor:brightness_set:50"),
+                L"No cancels without commands");
+    click_hot(MainWindow::Action::MonReset, 2, f, L"reset_again");
+    click_hot(MainWindow::Action::MonResetYes, 2, f, L"reset_yes");
+    flow_assert(f, L"confirm.yes", !g_win->confirm_mon_reset_ &&
+                                        link_has_sent(L"monitor:brightness_set:50") &&
+                                        link_has_sent(L"monitor:contrast_set:50"),
+                L"Yes sends brightness_set + contrast_set 50");
+    const RECT sr = g_win->slider_rect_[0];
+    const int lx = sr.left + (sr.right - sr.left) * 30 / 100;
+    const int ly = (sr.top + sr.bottom) / 2;
+    const MainWindow::Key k = g_win->find_hot(g_win->S(lx), g_win->S(ly));
+    flow_assert(f, L"slider.hit", k.action == MainWindow::Action::Slider && k.arg == 0, L"Brightness slider hit-test");
+    g_win->begin_slider_drag(0, lx);
+    const int value = g_win->slider_value_from_x(0, lx);
+    g_win->finish_slider_drag();
+    flow_assert(f, L"slider.value", value >= 28 && value <= 32, L"drag at 30% -> ~30");
+    flow_assert(f, L"slider.cmd", link_last_is(link_int_cmd(L"monitor:brightness_set:", value)),
+                L"brightness_set on release");
+    click_hot(MainWindow::Action::MonRefresh, 2, f, L"refresh");
+    flow_assert(f, L"cmd.refresh", link_last_is(L"monitor:refresh"), L"refresh sent");
+    const int before = fakes::state().launch_calls;
+    click_hot(MainWindow::Action::OpenApp, 2, f, L"open_row");
+    flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1, L"Open LightMonitor launches");
+}
+
+void flow_app_music_replica()
+{
+    const wchar_t* f = L"app_music_replica";
+    flow_begin();
+    fake_install(3, L"1.7.3", true, true);
+    sync_state();
+    set_release(3, L"1.7.3", L"1.7.3", 5600000);
+    link_begin(3);
+    link_int(3, "playing", 1);
+    link_int(3, "paused", 0);
+    link_str(3, "track", "Fake Track");
+    link_str(3, "artist", "Fake Artist");
+    link_int(3, "position", 3723);
+    link_int(3, "duration", 7541);
+    link_int(3, "volume", 65);
+    link_int(3, "log_volume", 1);
+    link_int(3, "replaygain_enabled", 0);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 3, f, L"nav");
+    flow_assert(f, L"replica.hots", has_hot(MainWindow::Action::MusPrev, 3) && has_hot(MainWindow::Action::MusPlayPause, 3) &&
+                                         has_hot(MainWindow::Action::MusNext, 3) &&
+                                         has_hot(MainWindow::Action::MusToggleLogVolume, 3) &&
+                                         has_hot(MainWindow::Action::MusToggleReplayGain, 3) &&
+                                         has_hot(MainWindow::Action::OpenApp, 3),
+                L"Music replica hots registered");
+    flow_png(f, L"01_linked", L"main");
+    click_hot(MainWindow::Action::MusPrev, 3, f, L"prev");
+    flow_assert(f, L"cmd.prev", link_last_is(L"music:prev"), L"prev");
+    click_hot(MainWindow::Action::MusPlayPause, 3, f, L"play_pause");
+    flow_assert(f, L"cmd.play_pause", link_last_is(L"music:play_pause"), L"play_pause");
+    click_hot(MainWindow::Action::MusNext, 3, f, L"next");
+    flow_assert(f, L"cmd.next", link_last_is(L"music:next"), L"next");
+    click_hot(MainWindow::Action::MusToggleLogVolume, 3, f, L"log_volume");
+    flow_assert(f, L"cmd.log_volume", link_last_is(L"music:toggle_log_volume"), L"toggle_log_volume");
+    click_hot(MainWindow::Action::MusToggleReplayGain, 3, f, L"replaygain");
+    flow_assert(f, L"cmd.replaygain", link_last_is(L"music:toggle_replaygain"), L"toggle_replaygain");
+    const RECT sr = g_win->slider_rect_[2];
+    const int lx = (sr.left + sr.right) / 2;
+    const int ly = (sr.top + sr.bottom) / 2;
+    const MainWindow::Key k = g_win->find_hot(g_win->S(lx), g_win->S(ly));
+    flow_assert(f, L"slider.hit", k.action == MainWindow::Action::Slider && k.arg == 2, L"Volume slider hit-test");
+    g_win->begin_slider_drag(2, lx);
+    const int value = g_win->slider_value_from_x(2, lx);
+    g_win->finish_slider_drag();
+    flow_assert(f, L"slider.cmd", link_last_is(link_int_cmd(L"music:volume_set:", value)), L"volume_set on release");
+    const int before = fakes::state().launch_calls;
+    click_hot(MainWindow::Action::OpenApp, 3, f, L"open_row");
+    flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1, L"Open LightMusic launches");
+}
+
+void flow_app_cleaner_replica()
+{
+    const wchar_t* f = L"app_cleaner_replica";
+    flow_begin();
+    fake_install(4, L"0.4.0", true, false);
+    sync_state();
+    set_release(4, L"0.4.0", L"0.4.0", 2900000);
+    link_begin(4);
+    link_int(4, "busy", 0);
+    link_str(4, "status", "Ready");
+    link_int(4, "boost_mem_pct", 87);
+    link_int(4, "boost_temp_bytes", 4294967296LL);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 4, f, L"nav");
+    flow_assert(f, L"replica.hots", has_hot(MainWindow::Action::CleanerAnalyze, 4) &&
+                                         has_hot(MainWindow::Action::CleanerBoost, 4) &&
+                                         has_hot(MainWindow::Action::OpenApp, 4),
+                L"Cleaner replica hots registered");
+    flow_png(f, L"01_linked", L"main");
+    click_hot(MainWindow::Action::CleanerAnalyze, 4, f, L"analyze");
+    flow_assert(f, L"cmd.analyze", link_last_is(L"cleaner:analyze"), L"analyze sent");
+    click_hot(MainWindow::Action::CleanerBoost, 4, f, L"boost");
+    flow_assert(f, L"confirm.shown", g_win->confirm_cleaner_boost_ && has_hot(MainWindow::Action::CleanerBoostYes, 4) &&
+                                         has_hot(MainWindow::Action::CleanerBoostNo, 4),
+                L"inline Boost confirm");
+    flow_png(f, L"02_confirm_boost", L"main");
+    click_hot(MainWindow::Action::CleanerBoostNo, 4, f, L"boost_no");
+    flow_assert(f, L"confirm.no", !g_win->confirm_cleaner_boost_ && !link_has_sent(L"cleaner:boost"),
+                L"No cancels without command");
+    click_hot(MainWindow::Action::CleanerBoost, 4, f, L"boost_again");
+    click_hot(MainWindow::Action::CleanerBoostYes, 4, f, L"boost_yes");
+    flow_assert(f, L"confirm.yes", !g_win->confirm_cleaner_boost_ && link_last_is(L"cleaner:boost"),
+                L"Yes sends boost");
+    link_int(4, "busy", 1);
+    g_win->rebuild_hot();
+    flow_assert(f, L"busy.disabled", !has_hot(MainWindow::Action::CleanerBoost, 4) &&
+                                         !has_hot(MainWindow::Action::CleanerAnalyze, 4) &&
+                                         has_hot(MainWindow::Action::OpenApp, 4),
+                L"busy cleaner disables Boost/Analyze");
+    flow_png(f, L"03_busy", L"main");
+    const int before = fakes::state().launch_calls;
+    click_hot(MainWindow::Action::OpenApp, 4, f, L"open_row");
+    flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1, L"Open LightCleaner launches");
+}
+
+// -- Settings -----------------------------------------------------------------
+
+void flow_settings_toggles_modes()
+{
+    const wchar_t* f = L"settings_toggles_modes";
+    flow_begin();
+    fake_install(0, L"1.4.2", true, true);
+    sync_state();
+    set_release(0, L"1.4.2", L"1.4.2", 4200000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav");
+    g_win->settings_.start_with_windows = false;
+    g_win->settings_.check_updates_on_start = false;
+    g_win->settings_.start_mode = core::StartMode::Minimized;
+    g_win->rebuild_hot();
+    flow_png(f, L"01_settings", L"main");
+    flow_assert(f, L"startup.initial", !g_win->settings_.start_with_windows && g_win->settings_.start_mode == core::StartMode::Minimized,
+                L"initial settings from reset_state");
+    click_hot(MainWindow::Action::ToggleStartup, 0, f, L"toggle_startup_on");
+    flow_assert(f, L"startup.on", fakes::state().autostart_calls == 1 && fakes::state().autostart_value &&
+                                     g_win->settings_.start_with_windows && fakes::state().save_settings_calls == 1 &&
+                                     fakes::state().saved_settings.start_with_windows,
+                L"Start with Windows -> set_autostart(true) + save");
+    click_hot(MainWindow::Action::ToggleStartup, 0, f, L"toggle_startup_off");
+    flow_assert(f, L"startup.off", fakes::state().autostart_calls == 2 && !fakes::state().autostart_value &&
+                                      !g_win->settings_.start_with_windows && fakes::state().save_settings_calls == 2,
+                L"Start with Windows -> set_autostart(false) + save");
+    click_hot(MainWindow::Action::ToggleStartupChecks, 0, f, L"toggle_checks");
+    flow_assert(f, L"checks.on", g_win->settings_.check_updates_on_start && fakes::state().save_settings_calls == 3 &&
+                                  fakes::state().saved_settings.check_updates_on_start,
+                L"Check for updates on start toggled + saved");
+    click_hot(MainWindow::Action::SetStartMode, 0, f, L"mode_silent");
+    flow_assert(f, L"mode.silent", g_win->settings_.start_mode == core::StartMode::Silent &&
+                                       fakes::state().save_settings_calls == 4 && fakes::state().hide_calls == 1 &&
+                                       !fakes::state().apps[0].window_visible,
+                L"Silent hides visible app window in place");
+    click_hot(MainWindow::Action::SetStartMode, 1, f, L"mode_minimized");
+    flow_assert(f, L"mode.minimized", g_win->settings_.start_mode == core::StartMode::Minimized &&
+                                          fakes::state().save_settings_calls == 5,
+                L"Minimized mode saved");
+    click_hot(MainWindow::Action::SetStartMode, 2, f, L"mode_off");
+    flow_assert(f, L"mode.off", g_win->settings_.start_mode == core::StartMode::Off &&
+                                    fakes::state().save_settings_calls == 6,
+                L"Off mode saved");
+    click_hot(MainWindow::Action::OpenDataFolder, 0, f, L"open_data_folder");
+    flow_assert(f, L"data_folder.opened", !fakes::state().shell_opened.empty() &&
+                                              fakes::state().shell_opened.back() == L"open:C:\\Fake\\LightSuiteRender\\data",
+                L"Open folder uses the isolated data folder path");
+    click_hot(MainWindow::Action::OpenGithub, 0, f, L"open_github");
+    flow_assert(f, L"github.opened", !fakes::state().shell_opened.empty() &&
+                                         fakes::state().shell_opened.back() == L"url:https://github.com/LightSuite",
+                L"GitHub Open -> shell_open_url");
+    flow_png(f, L"02_after", L"main");
+}
+
+void flow_settings_overrides()
+{
+    const wchar_t* f = L"settings_overrides";
+    flow_begin();
+    sync_state();
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav");
+    const int expected[4] = { -1, 0, 1, 2 }; // choice 0=Auto(-1), 1=Silent(0), 2=Minimized(1), 3=Off(2)
+    for (int choice : { 1, 2, 3, 0 }) {
+        click_hot(MainWindow::Action::SetAppStartMode, choice, f, L"app0_choice" + std::to_wstring(choice));
+        flow_assert(f, L"app0.choice" + std::to_wstring(choice),
+                    g_win->settings_.app_start_mode[0] == expected[choice], L"per-app override stored");
+    }
+    click_hot(MainWindow::Action::SetAppStartMode, 1 * 4 + 3, f, L"app1_off");
+    flow_assert(f, L"app1.off", g_win->settings_.app_start_mode[1] == 2, L"app 1 override Off");
+    click_hot(MainWindow::Action::SetAppStartMode, 2 * 4 + 3, f, L"app2_off");
+    flow_assert(f, L"app2.off", g_win->settings_.app_start_mode[2] == 2, L"app 2 override Off");
+    flow_assert(f, L"settings.saved", fakes::state().save_settings_calls == 6, L"every override saved");
+    flow_png(f, L"01_overrides", L"main");
+}
+
+// -- Quick panel / tray -------------------------------------------------------
+
+void flow_quick_rows()
+{
+    const wchar_t* f = L"quick_rows";
+    flow_begin();
+    base_mixed();
+    sync_state();
+    g_win->quick_rebuild_hot();
+    flow_assert(f, L"hots.header_rows_footer", has_quick(MainWindow::Action::CheckUpdates) &&
+                                                   has_quick(MainWindow::Action::NavApp, 0) &&
+                                                   has_quick(MainWindow::Action::NavApp, 4) &&
+                                                   has_quick(MainWindow::Action::PanelOpenMain),
+                L"refresh + 5 rows + footer registered");
+    flow_assert(f, L"hots.actions", has_quick(MainWindow::Action::CardAction, 0) &&
+                                       has_quick(MainWindow::Action::CardAction, 4),
+                L"trailing actions registered");
+    flow_png(f, L"01_quick", L"quick");
+    click_quick(MainWindow::Action::NavApp, 1, f, L"row_apo");
+    flow_assert(f, L"row.opens_page", g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 1,
+                L"row click opens app page");
+    flow_png(f, L"02_after_row_click", L"main");
+}
+
+void flow_quick_actions()
+{
+    const wchar_t* f = L"quick_actions";
+    flow_begin();
+    fake_uninstalled(0);
+    fake_install(1, L"2.0.1", true, false);  // Open
+    fake_install(2, L"2.0.1", false, false); // Update (release below)
+    fake_uninstalled(3);                     // Install (release below)
+    fake_install(4, L"0.4.0", true, true);   // Close
+    sync_state();
+    set_release(1, L"2.0.1", L"2.0.1", 1000);
+    set_release(2, L"2.0.1", L"2.1.0", 1000);
+    set_release(3, L"", L"1.7.3", 1000);
+    set_release(4, L"0.4.0", L"0.4.0", 1000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    g_win->quick_rebuild_hot();
+    flow_png(f, L"01_quick_actions", L"quick");
+    click_quick(MainWindow::Action::CardAction, 1, f, L"open");
+    flow_assert(f, L"open.launched", fakes::state().launch_calls == 1, L"row Open launches");
+    click_quick(MainWindow::Action::CardAction, 2, f, L"update");
+    flow_assert(f, L"update.job", g_win->job_active_ && g_win->job_type_ == MainWindow::JobType::Install,
+                L"row Update starts job");
+    finish_job();
+    g_win->quick_rebuild_hot();
+    flow_assert(f, L"update.notice", g_win->notice_ == L"1 app updated." &&
+                                         g_win->apps_[2].installed.version == L"2.1.0",
+                L"update finished + notice");
+    flow_png(f, L"02_quick_after_update", L"quick");
+    click_quick(MainWindow::Action::CardAction, 3, f, L"install");
+    finish_job();
+    g_win->quick_rebuild_hot();
+    flow_assert(f, L"install.notice", g_win->notice_ == L"1 app installed." &&
+                                         g_win->apps_[3].installed.installed,
+                L"install finished + notice");
+    click_quick(MainWindow::Action::CardAction, 4, f, L"close");
+    flow_assert(f, L"close.called", fakes::state().close_calls == 1, L"row Close -> close_app");
+    click_quick(MainWindow::Action::PanelOpenMain, 0, f, L"footer");
+    flow_assert(f, L"footer.home", g_win->page_ == MainWindow::Page::Home, L"footer opens main (stays Home)");
+    flow_assert(f, L"refresh.available", has_quick(MainWindow::Action::CheckUpdates), L"refresh glyph hot");
+}
+
+void flow_quick_busy()
+{
+    const wchar_t* f = L"quick_progress";
+    flow_begin();
+    base_mixed();
+    sync_state();
+    g_win->job_active_ = true;
+    g_win->job_type_ = MainWindow::JobType::Install;
+    g_win->job_status_ = L"Downloading LightCleaner v0.4.0...";
+    g_win->job_percent_ = 100;
+    g_win->rebuild_hot();
+    g_win->quick_rebuild_hot();
+    flow_assert(f, L"busy.hots", !has_quick(MainWindow::Action::CheckUpdates) &&
+                                     !has_quick(MainWindow::Action::CardAction, 0) &&
+                                     has_quick(MainWindow::Action::NavApp, 0) &&
+                                     has_quick(MainWindow::Action::PanelOpenMain),
+                L"job line: no refresh/actions, rows + footer kept");
+    flow_png(f, L"01_quick_progress", L"quick");
+    click_quick(MainWindow::Action::PanelOpenMain, 0, f, L"footer_busy");
+    flow_assert(f, L"footer.click", g_win->page_ == MainWindow::Page::Home, L"footer click works while busy");
+}
+
+void flow_tray_hits()
+{
+    const wchar_t* f = L"tray_hits";
+    flow_begin();
+    base_mixed();
+    sync_state();
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"go_settings");
+    g_win->on_tray_message(0, WM_LBUTTONUP);
+    flow_assert(f, L"single.arms_pending", g_win->tray_click_pending_, L"single click arms the panel timer");
+    g_win->on_tray_message(0, WM_LBUTTONDBLCLK);
+    flow_assert(f, L"double.opens_main", !g_win->tray_click_pending_ && g_win->page_ == MainWindow::Page::Settings,
+                L"double click opens main (page preserved)");
+    flow_png(f, L"01_after_dblclick", L"main");
+    std::printf("FLOW_NOT_COVERED tray.modal_menu (TrackPopupMenuEx needs HWND)\n");
+    std::printf("FLOW_NOT_COVERED tray.panel_toggle_timer (WM_TIMER 2 + quick HWND)\n");
+}
+
+// -- Strip / notices / edges --------------------------------------------------
+
+void flow_strip_states()
+{
+    const wchar_t* f = L"strip_notices";
+    flow_begin();
+    base_mixed();
+    sync_state();
+    g_win->notice_ = L"Installed LightAPM v12.345.6789 and updated LightAPO successfully.";
+    g_win->notice_error_ = false;
+    g_win->notice_visible_ = true;
+    g_win->rebuild_hot();
+    flow_png(f, L"01_notice_success", L"main");
+    g_win->notice_visible_ = false;
+    g_win->job_active_ = true;
+    g_win->job_type_ = MainWindow::JobType::Install;
+    g_win->job_status_ = L"Downloading LightAPO v2.1.0...";
+    g_win->job_percent_ = 42;
+    g_win->rebuild_hot();
+    flow_assert(f, L"progress.cancel_hot", has_hot(MainWindow::Action::CancelJob), L"Cancel shown while downloading");
+    flow_png(f, L"02_progress", L"main");
+    g_win->job_type_ = MainWindow::JobType::Uninstall;
+    g_win->job_status_ = L"Uninstalling LightAPO...";
+    g_win->job_percent_ = -1;
+    g_win->rebuild_hot();
+    flow_assert(f, L"indeterminate.no_cancel", !has_hot(MainWindow::Action::CancelJob),
+                L"Cancel hidden for indeterminate uninstall");
+    flow_png(f, L"03_indeterminate", L"main");
+    g_win->job_active_ = false;
+    g_win->job_type_ = MainWindow::JobType::None;
+    g_win->notice_ = L"Could not check for updates. Check your connection and try again.";
+    g_win->notice_error_ = true;
+    g_win->notice_visible_ = true;
+    g_win->rebuild_hot();
+    flow_png(f, L"04_notice_error", L"main");
+}
+
+void flow_edges()
+{
+    const wchar_t* f = L"edges";
+    flow_begin();
+    for (int i = 0; i < 5; ++i)
+        fake_uninstalled(i);
+    sync_state();
+    g_win->notice_ = L"Could not check for updates. Check your connection and try again.";
+    g_win->notice_error_ = true;
+    g_win->notice_visible_ = true;
+    g_win->rebuild_hot();
+    bool enabled = false, is_check = false;
+    flow_assert(f, L"empty.offline", g_win->hero_primary_label(enabled, is_check) == L"Retry check" &&
+                                         has_hot(MainWindow::Action::HeroPrimary) &&
+                                         !has_hot(MainWindow::Action::CheckUpdates),
+                L"empty + offline error -> Retry check only");
+    flow_png(f, L"01_empty_offline", L"main");
+
+    fake_install(0, L"1.0.0", false, false);
+    sync_state();
+    g_win->apps_[0].release_ok = false;
+    g_win->apps_[0].release_error = true;
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 0, f, L"nav_offline_app");
+    flow_assert(f, L"offline.row_retry", has_hot(MainWindow::Action::CheckUpdates, 0), L"app page Retry row");
+    flow_png(f, L"02_app_offline_retry", L"main");
+
+    fake_install(1, L"2026.12.27.1", true, false);
+    sync_state();
+    set_release(1, L"2026.12.27.1", L"2027.1.1.9999", 987654321);
+    g_win->apps_[1].installed.install_dir =
+        L"C:\\Fake\\A Very Long Installation Directory Name That Exceeds The Row Width\\LightAPO";
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 1, f, L"nav_long");
+    flow_assert(f, L"long.version_update", g_win->apps_[1].update_available && has_hot(MainWindow::Action::UpdateApp, 1),
+                L"long versions still detect + expose Update");
+    flow_png(f, L"03_long_versions", L"main");
+
+    fake_uninstalled(2);
+    sync_state();
+    set_release(2, L"", L"0.9.0", 3100000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 2, f, L"nav_notinstalled");
+    flow_assert(f, L"notinstalled.hots", has_hot(MainWindow::Action::InstallApp, 2) &&
+                                             !has_hot(MainWindow::Action::AskUninstall, 2) &&
+                                             !has_hot(MainWindow::Action::OpenApp, 2) &&
+                                             !has_hot(MainWindow::Action::OpenFolder, 2),
+                L"not installed: Install header only, no uninstall/folder/open");
+    flow_png(f, L"04_notinstalled", L"main");
+}
+
+// Failure / refusal edges: error notices are verbatim, state is not mutated,
+// controls come back, and quitting is refused while a job is active.
+void flow_failure_edges()
+{
+    const wchar_t* f = L"failure_edges";
+    flow_begin();
+    fake_install(0, L"1.0.0", false, false); // installed, stopped, Open action
+    fake_install(1, L"1.0.0", true, true);   // installed, window visible, Close action
+    fake_install(2, L"1.0.0", false, false); // installed with an update available
+    sync_state();
+    set_release(0, L"1.0.0", L"1.0.0", 1000);
+    set_release(1, L"1.0.0", L"1.0.0", 1000);
+    set_release(2, L"1.0.0", L"1.1.0", 1000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+
+    fakes::state().launch_ok = false;
+    click_hot(MainWindow::Action::CardAction, 0, f, L"card_open_fail");
+    flow_assert(f, L"open.failure_notice", g_win->notice_visible_ && g_win->notice_error_ &&
+                g_win->notice_ == L"Could not open LightAPM." && !fakes::state().apps[0].running,
+                L"launch failure -> error notice, app stays stopped");
+    flow_png(f, L"01_open_failure", L"main");
+    fakes::state().launch_ok = true;
+
+    fakes::state().close_ok = false;
+    click_hot(MainWindow::Action::CardAction, 1, f, L"card_close_fail");
+    flow_assert(f, L"close.failure_notice", g_win->notice_visible_ && g_win->notice_error_ &&
+                g_win->notice_ == L"Could not close LightAPO." && fakes::state().apps[1].window_visible,
+                L"close failure -> error notice, window stays open");
+    fakes::state().close_ok = true;
+
+    click_hot(MainWindow::Action::NavApp, 2, f, L"nav_update_fail");
+    fakes::state().job_ok = false;
+    fakes::state().job_message = L"Checksum mismatch (fake).";
+    click_hot(MainWindow::Action::UpdateApp, 2, f, L"update_fail");
+    flow_assert(f, L"update.fail_queued", g_win->job_active_ && g_win->batch_active_, L"update job started");
+    finish_job();
+    flow_assert(f, L"update.failure_notice", !g_win->busy() && g_win->notice_visible_ &&
+                g_win->notice_error_ && g_win->notice_ == L"Checksum mismatch (fake)." &&
+                g_win->apps_[2].installed.version == L"1.0.0" && g_win->apps_[2].update_available,
+                L"failed update: verbatim error notice, version/update unchanged");
+    flow_png(f, L"02_update_failure", L"main");
+    fakes::state().job_ok = true;
+    fakes::state().job_message.clear();
+
+    click_hot(MainWindow::Action::AskUninstall, 2, f, L"ask_uninstall_fail");
+    fakes::state().job_ok = false;
+    fakes::state().job_message = L"Uninstaller exit code 5 (fake).";
+    click_hot(MainWindow::Action::ConfirmUninstall, 2, f, L"confirm_uninstall_fail");
+    finish_job();
+    flow_assert(f, L"uninstall.failure_notice", !g_win->busy() && !g_win->confirm_uninstall_ &&
+                g_win->notice_visible_ && g_win->notice_error_ &&
+                g_win->notice_ == L"Uninstaller exit code 5 (fake)." &&
+                g_win->apps_[2].installed.installed,
+                L"failed uninstall: verbatim error notice, app still installed");
+    fakes::state().job_ok = true;
+    fakes::state().job_message.clear();
+
+    g_win->job_active_ = true;
+    g_win->job_type_ = MainWindow::JobType::Install;
+    g_win->rebuild_hot();
+    g_win->quit_app();
+    flow_assert(f, L"quit.busy_refused", !g_win->shutting_down_ && g_win->notice_visible_ &&
+                g_win->notice_error_ &&
+                g_win->notice_ == L"Wait for the current task to finish before quitting." &&
+                g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 2,
+                L"quit refused while busy with error notice, current page kept");
+    flow_png(f, L"03_quit_busy", L"main");
+    g_win->job_active_ = false;
+    g_win->job_type_ = MainWindow::JobType::None;
+    g_win->rebuild_hot();
+
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav_settings_fail");
+    g_win->settings_.start_with_windows = true;
+    g_win->rebuild_hot();
+    const int saves_before = fakes::state().save_settings_calls;
+    fakes::state().autostart_ok = false;
+    click_hot(MainWindow::Action::ToggleStartup, 0, f, L"toggle_startup_fail");
+    flow_assert(f, L"startup.failure_notice", g_win->settings_.start_with_windows &&
+                g_win->notice_visible_ && g_win->notice_error_ &&
+                g_win->notice_ == L"Could not update the Windows startup entry." &&
+                fakes::state().save_settings_calls == saves_before && !fakes::state().autostart_value,
+                L"autostart failure: error notice, setting kept, nothing saved");
+    fakes::state().autostart_ok = true;
+}
+
+void run_flow_suite()
+{
+    flow_home_nav();
+    flow_home_card_actions();
+    flow_home_hero_update_all();
+    flow_home_hero_install_missing();
+    flow_home_hero_retry_and_checking();
+    flow_home_busy();
+    flow_app_lifecycle();
+    flow_app_install_update();
+    flow_app_rows_edges();
+    flow_app_apm_replica();
+    flow_app_apo_replica();
+    flow_app_monitor_replica();
+    flow_app_music_replica();
+    flow_app_cleaner_replica();
+    flow_settings_toggles_modes();
+    flow_settings_overrides();
+    flow_quick_rows();
+    flow_quick_actions();
+    flow_quick_busy();
+    flow_tray_hits();
+    flow_strip_states();
+    flow_edges();
+    flow_failure_edges();
+}
+
+int run_flows_one(const std::wstring& out_dir, int dark, int dpi)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (!init_fake_state(dark, dpi)) {
+        std::printf("FLOWS_FAIL init\n");
+        return 1;
+    }
+    if (!probe_text_renders()) {
+        std::printf("FLOWS_FAIL text probe: no glyphs drawn\n");
+        return 1;
+    }
+    g_flow_dir = out_dir;
+    g_flow_dark = dark;
+    g_flow_dpi = dpi;
+    g_flow_pngs = 0;
+    g_flow_pass = 0;
+    g_flow_fail = 0;
+    std::printf("FLOWS_BEGIN theme=%ls dpi=%d\n", flow_theme(), dpi);
+    print_not_covered();
+    run_flow_suite();
+    std::printf("FLOWS_DONE theme=%ls dpi=%d pass=%d fail=%d png=%d\n", flow_theme(), dpi, g_flow_pass,
+                g_flow_fail, g_flow_pngs);
+    return g_flow_fail == 0 ? 0 : 1;
+}
+
+int spawn_flows_one(int dark, int dpi, const std::wstring& out_dir)
+{
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH))
+        return 1;
+    std::wstring cmd = quoted(exe) + L" --flows-one " + quoted(out_dir) + L" " + std::to_wstring(dark) + L" " +
+                       std::to_wstring(dpi);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        std::printf("FLOWS_FAIL spawn dark=%d dpi=%d err=%lu\n", dark, dpi, GetLastError());
+        return 1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0 ? 0 : 1;
+}
+
+int run_flows(const std::wstring& out_dir, bool full)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    int failed_variants = 0;
+    int variants = 0;
+    // Default = light-96 only (fast gate); `all` = light/dark x 96/144.
+    const int darks = full ? 2 : 1;
+    const int dpis[2] = { 96, 144 };
+    const int n_dpi = full ? 2 : 1;
+    for (int dark = 0; dark < darks; ++dark)
+        for (int di = 0; di < n_dpi; ++di) {
+            ++variants;
+            if (spawn_flows_one(dark, dpis[di], out_dir) != 0)
+                ++failed_variants;
+        }
+    std::printf("FLOWS_DONE variants=%d failed_variants=%d\n", variants, failed_variants);
+    return failed_variants == 0 ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    auto wide = [](const char* s) {
+        std::wstring r;
+        for (const char* p = s; *p; ++p)
+            r.push_back(static_cast<wchar_t>(*p));
+        return r;
+    };
+    if (argc >= 3 && std::string(argv[1]) == "--render-one") {
+        if (argc < 7)
+            return 1;
+        const std::wstring dir = wide(argv[2]);
+        const std::wstring screen = wide(argv[3]);
+        const std::wstring name = wide(argv[4]);
+        return run_one(dir, screen.c_str(), name.c_str(), std::atoi(argv[5]), std::atoi(argv[6]));
+    }
+    if (argc >= 3 && std::string(argv[1]) == "--render") {
+        const std::wstring dir = wide(argv[2]);
+        std::wstring only = argc >= 4 ? wide(argv[3]) : std::wstring();
+        bool full = false;
+        if (only == L"all") { only.clear(); full = true; }
+        return run_all(dir, only.empty() ? nullptr : only.c_str(), full);
+    }
+    if (argc >= 3 && std::string(argv[1]) == "--flows-one") {
+        if (argc < 5)
+            return 1;
+        return run_flows_one(wide(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]));
+    }
+    if (argc >= 3 && std::string(argv[1]) == "--flows") {
+        bool full = argc >= 4 && std::string(argv[3]) == "all";
+        return run_flows(wide(argv[2]), full);
+    }
+    std::printf("usage: LightSuiteRender.exe --render <out_dir> [screen]\n"
+                "       LightSuiteRender.exe --flows <out_dir>\n");
+    return 1;
+}

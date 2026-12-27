@@ -12,6 +12,8 @@
 
 #include "app_version.h"
 #include "core/catalog.h"
+#include "core/identity.h"
+#include "platform/platform.h"
 #include "ui/main_window.h"
 #include "ui/text.h"
 
@@ -63,17 +65,27 @@ int page_code_for(const std::wstring& page)
     return kShowDefault;
 }
 
+// A renamed copy (LightSuite-DEV.exe) runs in dev mode even without --dev.
+bool exe_name_is_dev()
+{
+    wchar_t buf[MAX_PATH * 2] = {};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0)
+        return false;
+    return core::exe_name_is_dev(std::wstring(buf, len));
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
     enable_per_monitor_dpi();
-    SetCurrentProcessExplicitAppUserModelID(L"LightSuite.LightSuite");
 
     bool start_minimized = false;
     bool quit_flag = false;
     bool version_flag = false;
     bool quick_flag = false;
+    bool dev_mode = exe_name_is_dev();
     std::wstring page;
 
     int argc = 0;
@@ -89,6 +101,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 version_flag = true;
             } else if (arg == L"--quick") {
                 quick_flag = true;
+            } else if (arg == L"--dev") {
+                dev_mode = true;
             } else if (arg.rfind(L"--page=", 0) == 0) {
                 page = arg.substr(7);
             } else if (arg == L"--page" && i + 1 < argc) {
@@ -98,15 +112,46 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         LocalFree(argv);
     }
 
+    // Dev mode must be known before any data path, identity or window-class
+    // lookup: it swaps in isolated folders/names so a DEV instance can run
+    // beside the installed app without touching its data or registration.
+    platform::suite_set_dev_mode(dev_mode);
+    const core::SuiteIdentity identity = core::suite_identity(dev_mode);
+
+    if (dev_mode) {
+        // Fail closed: a DEV instance whose isolated folders cannot be
+        // resolved must abort here, never fall back to the installed app's
+        // %LOCALAPPDATA% data.
+        const std::wstring data = platform::suite_data_dir();
+        if (!core::dev_data_dir_is_isolated(data)) {
+            MessageBoxW(nullptr,
+                        L"LightSuite DEV could not resolve its isolated data folders. "
+                        L"Aborting instead of touching the installed app's data.",
+                        L"LightSuite DEV", MB_ICONERROR | MB_OK);
+            return 1;
+        }
+    }
+
+    SetCurrentProcessExplicitAppUserModelID(identity.aumid);
+
     if (version_flag) {
-        write_console_line(L"LightSuite v" LIGHTSUITE_VERSION_WIDE);
+        write_console_line(identity.version_label);
         return 0;
     }
 
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\LightSuite.SingleInstance");
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, identity.mutex_name);
+    if (dev_mode && !mutex) {
+        // Fail closed: a DEV instance whose isolated mutex cannot be created
+        // must abort, never fall through toward the prod single-instance path.
+        MessageBoxW(nullptr,
+                    L"LightSuite DEV could not create its single-instance mutex. "
+                    L"Aborting instead of risking the installed app's instance.",
+                    L"LightSuite DEV", MB_ICONERROR | MB_OK);
+        return 1;
+    }
     const bool already_running = mutex && GetLastError() == ERROR_ALREADY_EXISTS;
     if (already_running) {
-        HWND existing = FindWindowW(L"LightSuite.MainWindow", nullptr);
+        HWND existing = FindWindowW(MainWindow::class_name(), nullptr);
         if (existing) {
             if (quit_flag)
                 PostMessageW(existing, WM_APP_QUIT_REQUEST, 0, 0);
