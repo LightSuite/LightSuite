@@ -51,6 +51,30 @@ constexpr int kClientH = 640;
 constexpr int kContentX = 108; // sidebar + 24 padding
 constexpr int kContentW = 828;
 
+// Settings page geometry shared by paint_settings and rebuild_hot.
+constexpr int kSetLeftW = 456;
+constexpr int kSetColGap = 16;
+constexpr int kSetRightX = kContentX + kSetLeftW + kSetColGap; // 580
+constexpr int kSetRightW = kContentW - kSetLeftW - kSetColGap; // 356
+constexpr int kSetCardY = 100;
+constexpr int kSetPrefPad = 14;
+constexpr int kSetPrefRowH = 64;
+constexpr int kSetPrefsH = kSetPrefPad * 2 + 3 * kSetPrefRowH; // 220
+constexpr int kSetAppsY = kSetCardY + kSetPrefsH + 16;        // 336
+constexpr int kSetAppsPad = 12;
+constexpr int kSetAppRowH = 38;
+constexpr int kSetAppsH = kSetAppsPad * 2 + 5 * kSetAppRowH;  // 214
+constexpr int kSetUpdateY = kSetCardY;                        // 100
+constexpr int kSetUpdateH = 164;
+constexpr int kSetReadyY = kSetUpdateY + kSetUpdateH + 16;    // 280
+constexpr int kSetReadyH = 136;
+constexpr int kSetLinkY = kSetReadyY + kSetReadyH + 16;       // 432
+constexpr int kSetLinkH = 56;
+constexpr int kSetLinkGap = 12;
+constexpr int kSetAppSegW = 64;
+constexpr int kSetAppSegGap = 5;
+constexpr int kSetAppSegH = 26;
+
 COLORREF on_color(COLORREF c)
 {
     const double lum = (0.299 * GetRValue(c) + 0.587 * GetGValue(c) + 0.114 * GetBValue(c)) / 255.0;
@@ -290,17 +314,36 @@ MainWindow::~MainWindow()
 {
     if (job_thread_.joinable())
         job_thread_.detach();
+    if (icon_small_ && icon_small_ != icon_big_)
+        DestroyIcon(icon_small_);
+    if (icon_big_)
+        DestroyIcon(icon_big_);
 }
 
 void MainWindow::register_classes()
 {
+    if (!icon_big_) {
+        icon_big_ = static_cast<HICON>(LoadImageW(
+            instance_, MAKEINTRESOURCEW(AppIcons::kSuite), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    }
+    if (!icon_small_) {
+        icon_small_ = static_cast<HICON>(LoadImageW(
+            instance_, MAKEINTRESOURCEW(AppIcons::kSuite), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    }
+    if (!icon_big_)
+        icon_big_ = LoadIconW(instance_, MAKEINTRESOURCEW(AppIcons::kSuite));
+    if (!icon_small_)
+        icon_small_ = icon_big_;
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = wnd_proc_static;
     wc.hInstance = instance_;
-    wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(AppIcons::kSuite));
-    wc.hIconSm = wc.hIcon;
+    wc.hIcon = icon_big_;
+    wc.hIconSm = icon_small_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = class_name();
     RegisterClassExW(&wc);
@@ -389,6 +432,10 @@ bool MainWindow::create(bool start_minimized)
                             nullptr, nullptr, instance_, this);
     if (!hwnd_)
         return false;
+    if (icon_big_)
+        SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon_big_));
+    if (icon_small_)
+        SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_small_));
     apply_initial_layout();
     apply_window_theme(hwnd_, theme_);
 
@@ -482,7 +529,10 @@ void MainWindow::show_main(int page_code)
 
 void MainWindow::quit_app()
 {
-    if (busy()) {
+    // During a hub self-update the elevated setup asks the running hub to
+    // close so it can replace LightSuite.exe and relaunch the new build.
+    const bool self_update = job_active_ && job_type_ == JobType::SelfUpdate;
+    if (busy() && !self_update) {
         show_main(kShowDefault);
         set_notice(L"Wait for the current task to finish before quitting.", true);
         return;
@@ -525,6 +575,48 @@ void MainWindow::recompute_update_flags()
 bool MainWindow::release_ready(const AppState& st) const
 {
     return st.release_ok && core::pick_install_asset(st.release) != nullptr;
+}
+
+bool MainWindow::suite_update_available() const
+{
+    if (!suite_release_ok_)
+        return false;
+    core::Version have;
+    if (!core::parse_version(LIGHTSUITE_VERSION_WIDE, have))
+        return false;
+    return core::compare_versions(have, suite_release_.version) < 0;
+}
+
+bool MainWindow::suite_update_ready() const
+{
+    return suite_release_ok_ && core::pick_install_asset(suite_release_) != nullptr;
+}
+
+bool MainWindow::suite_update_enabled() const
+{
+    if (platform::suite_dev_mode())
+        return false;
+    if (busy() || checking_)
+        return false;
+    return true;
+}
+
+std::wstring MainWindow::suite_update_label() const
+{
+    if (platform::suite_dev_mode())
+        return L"Check now";
+    if (job_active_ && job_type_ == JobType::SelfUpdate) {
+        if (job_status_.rfind(L"Downloading", 0) == 0)
+            return L"Downloading\u2026";
+        if (job_status_.rfind(L"Verifying", 0) == 0)
+            return L"Verifying\u2026";
+        return L"Installing\u2026";
+    }
+    if (checking_)
+        return L"Checking\u2026";
+    if (suite_update_available() && suite_update_ready())
+        return L"Download & Install";
+    return L"Check now";
 }
 
 int MainWindow::installed_count() const
@@ -1160,25 +1252,27 @@ void MainWindow::start_check(bool force, bool allow_network)
 void MainWindow::check_worker(HWND hwnd, bool force, bool allow_network)
 {
     const int count = core::app_count();
-    for (int i = 0; i < count; ++i) {
-        const core::AppInfo& info = core::app_at(i);
+    // Index kAppCount is the LightSuite hub itself (repo "LightSuite").
+    for (int i = 0; i <= count; ++i) {
+        const bool hub = i == count;
+        const std::wstring repo = hub ? L"LightSuite" : std::wstring(core::app_at(i).repo);
         std::string raw;
         bool got = false;
-        if (!force && platform::read_release_cache(info.repo, 6 * 3600, raw))
+        if (!force && platform::read_release_cache(repo, 6 * 3600, raw))
             got = !raw.empty();
         // DEV: never hit the network for release metadata (http also refuses).
         if (!got && allow_network && platform::suite_can_mutate()) {
-            const std::wstring url = std::wstring(L"https://api.github.com/repos/LightSuite/") + info.repo +
+            const std::wstring url = std::wstring(L"https://api.github.com/repos/LightSuite/") + repo +
                                      L"/releases/latest";
             std::string body;
             std::wstring err;
             if (platform::http_get_text(url, body, err)) {
                 raw = body;
-                platform::write_release_cache(info.repo, body);
+                platform::write_release_cache(repo, body);
                 got = true;
             }
         }
-        if (!got && force && platform::read_release_cache(info.repo, 0, raw))
+        if (!got && force && platform::read_release_cache(repo, 0, raw))
             got = !raw.empty();
 
         auto* result = new CheckResult();
@@ -1210,6 +1304,14 @@ void MainWindow::on_release_result(CheckResult* result)
         st.release_message = result->error;
         st.update_available = false;
         recompute_update_flags();
+    } else if (idx == kAppCount) {
+        suite_release_ = result->release;
+        suite_release_ok_ = result->ok && result->release.valid;
+        suite_release_error_ = !suite_release_ok_;
+        suite_release_message_ = result->error;
+        suite_checked_ = true;
+        if (suite_release_ok_)
+            suite_install_error_.clear();
     }
     delete result;
     rebuild_hot();
@@ -1429,6 +1531,88 @@ void MainWindow::start_uninstall_job(int app)
     });
 }
 
+void MainWindow::activate_suite_update()
+{
+    if (platform::suite_dev_mode()) {
+        set_notice(L"DEV build: updates are disabled.", true);
+        return;
+    }
+    if (busy() || checking_)
+        return;
+    if (suite_update_available() && suite_update_ready()) {
+        start_self_update_job();
+        return;
+    }
+    start_check(true, true);
+}
+
+void MainWindow::start_self_update_job()
+{
+    if (busy())
+        return;
+    if (platform::suite_dev_mode()) {
+        set_notice(L"DEV build: updates are disabled.", true);
+        return;
+    }
+    if (!suite_update_available()) {
+        start_check(true, true);
+        return;
+    }
+    const core::ReleaseAsset* asset = core::pick_install_asset(suite_release_);
+    if (!asset) {
+        set_notice(L"Release information is unavailable.", true);
+        return;
+    }
+    const core::ReleaseAsset asset_copy = *asset;
+    job_active_ = true;
+    job_type_ = JobType::SelfUpdate;
+    job_index_ = kAppCount;
+    job_was_update_ = true;
+    job_percent_ = -1;
+    job_status_ = L"Preparing update\u2026";
+    job_cancel_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(job_mutex_);
+        shared_status_ = job_status_;
+        shared_percent_ = -1;
+        shared_outcome_ = JobOutcome{};
+    }
+    suite_install_error_.clear();
+    clear_notice();
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (quick_visible_ && quick_hwnd_) {
+        quick_rebuild_hot();
+        show_quick_panel();
+    }
+    job_thread_ = std::thread([this, asset_copy]() {
+        platform::JobCallbacks cb;
+        cb.progress = [this](const std::wstring& status, int percent) {
+            {
+                std::lock_guard<std::mutex> lock(job_mutex_);
+                shared_status_ = status;
+                shared_percent_ = percent;
+            }
+            if (hwnd_)
+                PostMessageW(hwnd_, WM_APP_JOB_UPDATE, 0, 0);
+        };
+        cb.canceled = [this]() { return job_cancel_.load(); };
+        const platform::JobResult r = platform::install_self_update(asset_copy, cb);
+        {
+            std::lock_guard<std::mutex> lock(job_mutex_);
+            shared_outcome_.ok = r.ok;
+            shared_outcome_.canceled = r.canceled;
+            shared_outcome_.restart_self = r.restart_self;
+            shared_outcome_.message = r.message;
+            shared_outcome_.index = kAppCount;
+            shared_outcome_.type = JobType::SelfUpdate;
+        }
+        if (hwnd_)
+            PostMessageW(hwnd_, WM_APP_JOB_DONE, 0, 0);
+    });
+}
+
 void MainWindow::on_job_update_message()
 {
     {
@@ -1462,7 +1646,20 @@ void MainWindow::on_job_done_message()
 
     refresh_installed();
 
-    if (outcome.ok) {
+    if (outcome.type == JobType::SelfUpdate) {
+        if (outcome.ok) {
+            suite_install_error_.clear();
+            set_notice(L"LightSuite update installed.", false);
+            if (outcome.restart_self)
+                PostMessageW(hwnd_, WM_APP_QUIT_REQUEST, 0, 0);
+        } else {
+            std::wstring message = outcome.canceled ? L"Update canceled." : outcome.message;
+            if (message.empty())
+                message = L"The update failed.";
+            suite_install_error_ = message;
+            set_notice(message, true);
+        }
+    } else if (outcome.ok) {
         if (outcome.type == JobType::Install) {
             if (idx >= 0 && idx < kAppCount) {
                 const core::AppInfo& info = core::app_info(static_cast<core::AppId>(idx));
@@ -1724,6 +1921,8 @@ void MainWindow::activate(const Hot& hot)
             } else if (!checking_) {
                 start_check(true, true);
             }
+        } else if (suite_update_available() && suite_update_ready()) {
+            start_self_update_job();
         } else if (!checking_) {
             start_check(true, true);
         }
@@ -1732,6 +1931,9 @@ void MainWindow::activate(const Hot& hot)
     case Action::CheckUpdates:
         if (!checking_ && !busy())
             start_check(true, true);
+        break;
+    case Action::SuiteUpdateAction:
+        activate_suite_update();
         break;
     case Action::CardAction:
         activate_app_primary(hot.arg);
@@ -2211,47 +2413,58 @@ void MainWindow::rebuild_hot()
             y += 72;
         }
     } else if (page_ == Page::Settings) {
-        // Layout mirrors paint_settings: compact 56 px rows at pitch 64
-        // starting y=92, per-app start-mode card at y=284, then Data
-        // folder (464) and GitHub (528) rows.
+        const int left_x = kContentX;
+        const int left_w = kSetLeftW;
+        const int right_x = kSetRightX;
+        const int right_w = kSetRightW;
         static const Action kToggleActions[2] = { Action::ToggleStartup, Action::ToggleStartupChecks };
         for (int i = 0; i < 2; ++i) {
-            const int y = 92 + i * 64;
-            add_hot(kContentX, y, kContentX + kContentW, y + 56, kToggleActions[i], 0);
+            const int y = kSetCardY + kSetPrefPad + i * kSetPrefRowH;
+            add_hot(left_x, y, left_x + left_w, y + kSetPrefRowH, kToggleActions[i], 0);
         }
         {
-            // Start mode segmented control: Silent | Minimized | Off
-            const int y = 92 + 2 * 64;
-            const int seg_w = 78, seg_gap = 8;
-            const int group_l = kContentX + kContentW - 16 - (3 * seg_w + 2 * seg_gap);
+            const int y = kSetCardY + kSetPrefPad + 2 * kSetPrefRowH;
+            const int seg_w = 64, seg_gap = 6;
+            const int group_l = left_x + left_w - 18 - (3 * seg_w + 2 * seg_gap);
+            const int group_y = y + (kSetPrefRowH - 30) / 2;
             for (int i = 0; i < 3; ++i) {
                 const int l = group_l + i * (seg_w + seg_gap);
-                add_hot(l, y + 14, l + seg_w, y + 42, Action::SetStartMode, i);
+                add_hot(l, group_y, l + seg_w, group_y + 30, Action::SetStartMode, i);
             }
         }
         {
-            // Per-app start-mode card: Auto | Silent | Minimized | Off per app.
-            const int seg_w = 62, seg_gap = 8;
-            const int group_l = kContentX + kContentW - 16 - (4 * seg_w + 3 * seg_gap);
+            const int group_l =
+                left_x + left_w - 18 - (4 * kSetAppSegW + 3 * kSetAppSegGap);
             for (int app = 0; app < kAppCount; ++app) {
-                const int ry = 290 + app * 32;
+                const int ry = kSetAppsY + kSetAppsPad + app * kSetAppRowH;
+                const int seg_y = ry + (kSetAppRowH - kSetAppSegH) / 2;
                 for (int choice = 0; choice < 4; ++choice) {
-                    const int l = group_l + choice * (seg_w + seg_gap);
-                    add_hot(l, ry + 5, l + seg_w, ry + 27, Action::SetAppStartMode, app * 4 + choice);
+                    const int l = group_l + choice * (kSetAppSegW + kSetAppSegGap);
+                    add_hot(l, seg_y, l + kSetAppSegW, seg_y + kSetAppSegH,
+                            Action::SetAppStartMode, app * 4 + choice);
                 }
             }
         }
         {
+            const std::wstring label = suite_update_label();
+            const int bw = std::max(120, text_w(fonts_.button, label) + 34);
+            const int bl = right_x + right_w - 16 - bw;
+            if (suite_update_enabled())
+                add_hot(bl, kSetUpdateY + 118, bl + bw, kSetUpdateY + 150,
+                        Action::SuiteUpdateAction, 0);
+        }
+        {
             const std::wstring label = L"Open folder";
             const int bw = std::max(76, text_w(fonts_.button, label) + 34);
-            const int bl = kContentX + kContentW - 16 - bw;
-            add_hot(bl, 464 + 13, bl + bw, 464 + 43, Action::OpenDataFolder, 0);
+            const int bl = right_x + right_w - 16 - bw;
+            add_hot(bl, kSetLinkY + 13, bl + bw, kSetLinkY + 43, Action::OpenDataFolder, 0);
         }
         {
             const std::wstring label = L"Open";
             const int bw = std::max(72, text_w(fonts_.button, label) + 34);
-            const int bl = kContentX + kContentW - 16 - bw;
-            add_hot(bl, 528 + 13, bl + bw, 528 + 43, Action::OpenGithub, 0);
+            const int y = kSetLinkY + kSetLinkH + kSetLinkGap;
+            const int bl = right_x + right_w - 16 - bw;
+            add_hot(bl, y + 13, bl + bw, y + 43, Action::OpenGithub, 0);
         }
     }
 
@@ -2310,6 +2523,8 @@ std::wstring MainWindow::hero_primary_label(bool& enabled, bool& is_check) const
         is_check = true;
         return L"Retry check";
     }
+    if (suite_update_available() && suite_update_ready())
+        return L"Update LightSuite";
     is_check = true;
     if (checking_) {
         enabled = false;
@@ -2993,10 +3208,16 @@ void MainWindow::paint_app_page(Canvas& c)
 
 void MainWindow::paint_settings(Canvas& c)
 {
-    const int cx = kContentX;
-    const int cw = kContentW;
-    txt(c, fonts_.page_title, L"Settings", cx, 16, cx + 400, 44, DT_LEFT, theme_.text);
-    txt(c, fonts_.small, core::suite_identity(platform::suite_dev_mode()).version_label, cx, 42, cx + 520, 60, DT_LEFT, theme_.text2);
+    const int left_x = kContentX;
+    const int left_w = kSetLeftW;
+    const int right_x = kSetRightX;
+    const int right_w = kSetRightW;
+
+    txt(c, fonts_.page_title, L"Settings", kContentX, 16, kContentX + 400, 44, DT_LEFT, theme_.text);
+    txt(c, fonts_.small,
+        core::suite_identity(platform::suite_dev_mode()).version_label +
+            L" \u00B7 Preferences, updates and readiness",
+        kContentX, 42, kContentX + 620, 60, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
 
     auto draw_switch = [&](int x, int y, bool on) {
         const COLORREF track = on ? theme_.accent : blend_color(theme_.control, theme_.text2, 0.55);
@@ -3004,21 +3225,21 @@ void MainWindow::paint_settings(Canvas& c)
         c.fill_circle(S(x + (on ? 30 : 12)), S(y + 12), S(8), RGB(255, 255, 255));
     };
 
-    int y = 92;
-    for (int i = 0; i < 5; ++i) {
+    txt(c, fonts_.label, L"PREFERENCES", left_x + 4, 76, left_x + left_w - 4, 90, DT_LEFT, theme_.text2);
+    txt(c, fonts_.label, L"LIGHTSUITE", right_x + 4, 76, right_x + right_w - 4, 90, DT_LEFT, theme_.text2);
+
+    // ---- Left column: one preferences card with generous 64px rows --------
+    pill(c, left_x, kSetCardY, left_x + left_w, kSetCardY + kSetPrefsH, 12, theme_.card, theme_.border);
+    for (int i = 0; i < 3; ++i) {
+        const int row_y = kSetCardY + kSetPrefPad + i * kSetPrefRowH;
         const bool toggle_row = i < 2;
-        const bool mode_row = i == 2;
         const Action row_action = i == 0 ? Action::ToggleStartup : Action::ToggleStartupChecks;
         const bool hover = toggle_row && hover_ == Key{ row_action, 0 };
-        pill(c, cx, y, cx + cw, y + 56, 12, hover ? style_hover_card(theme_) : theme_.card,
-             hover ? blend_color(theme_.border, theme_.accent, 0.3) : theme_.border);
-
-        const wchar_t* glyph = i == 0 ? kGlyphStartup
-                              : i == 1 ? kGlyphSync
-                              : i == 2 ? kGlyphApp
-                              : i == 3 ? kGlyphFolder
-                                       : kGlyphLink;
-        draw_glyph_tile(c, cx + 16, y + 11, glyph);
+        if (hover)
+            pill(c, left_x + 6, row_y + 4, left_x + left_w - 6, row_y + kSetPrefRowH - 4, 8,
+                 style_hover_card(theme_), kNoEdge);
+        const wchar_t* glyph = i == 0 ? kGlyphStartup : (i == 1 ? kGlyphSync : kGlyphApp);
+        draw_glyph_tile(c, left_x + 16, row_y + (kSetPrefRowH - 34) / 2, glyph);
 
         std::wstring title, line;
         if (i == 0) {
@@ -3026,88 +3247,216 @@ void MainWindow::paint_settings(Canvas& c)
             line = L"Open LightSuite minimized to the tray when you sign in.";
         } else if (i == 1) {
             title = L"Check for updates on start";
-            line = L"Look for new app releases when LightSuite opens.";
-        } else if (i == 2) {
-            title = L"Start installed apps";
-            line = L"Apps set to Auto below follow this. Silent: tray only. "
-                   L"Minimized: tray + taskbar.";
-        } else if (i == 3) {
-            title = L"Data folder";
-            line = platform::suite_data_dir();
+            line = L"Look for new app and LightSuite releases when LightSuite opens.";
         } else {
-            title = L"LightSuite on GitHub";
-            line = L"github.com/LightSuite";
+            title = L"Start installed apps";
+            line = L"Tray, taskbar or off.";
         }
-        txt(c, fonts_.card_title, title, cx + 64, y + 9, cx + cw - 24, y + 26, DT_LEFT | DT_END_ELLIPSIS,
-            theme_.text);
-
-        if (mode_row) {
-            const int seg_w = 78, seg_gap = 8;
-            const int group_l = cx + cw - 16 - (3 * seg_w + 2 * seg_gap);
+        txt(c, fonts_.card_title, title, left_x + 64, row_y + 12, left_x + left_w - 18, row_y + 32,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        int text_r = left_x + left_w - 18;
+        if (i == 2) {
+            const int seg_w = 64, seg_gap = 6;
+            const int group_l = left_x + left_w - 18 - (3 * seg_w + 2 * seg_gap);
+            const int group_y = row_y + (kSetPrefRowH - 30) / 2;
             static const wchar_t* const kModes[3] = { L"Silent", L"Minimized", L"Off" };
             const int current = settings_.start_mode == core::StartMode::Minimized
                                     ? 1
                                     : (settings_.start_mode == core::StartMode::Off ? 2 : 0);
+            text_r = group_l - 12;
             for (int s = 0; s < 3; ++s) {
                 const int l = group_l + s * (seg_w + seg_gap);
                 const bool active = s == current;
                 const bool seg_hover = !active && hover_ == Key{ Action::SetStartMode, s };
                 if (active)
-                    pill(c, l, y + 14, l + seg_w, y + 42, 8, theme_.accent, kNoEdge);
+                    pill(c, l, group_y, l + seg_w, group_y + 30, 8, theme_.accent, kNoEdge);
                 else
-                    pill(c, l, y + 14, l + seg_w, y + 42, 8,
+                    pill(c, l, group_y, l + seg_w, group_y + 30, 8,
                          seg_hover ? style_hover_fill(theme_) : theme_.control, theme_.border);
-                txt(c, fonts_.small_strong, kModes[s], l, y + 14, l + seg_w, y + 42, DT_CENTER,
+                txt(c, fonts_.small_strong, kModes[s], l, group_y, l + seg_w, group_y + 30, DT_CENTER,
                     active ? theme_.on_accent : theme_.text2);
             }
-            txt(c, fonts_.small, line, cx + 64, y + 29, group_l - 12, y + 45, DT_LEFT | DT_END_ELLIPSIS,
-                theme_.text2);
-        } else if (toggle_row) {
-            const bool on = i == 0 ? settings_.start_with_windows : settings_.check_updates_on_start;
-            draw_switch(cx + cw - 16 - 42, y + 16, on);
-            txt(c, fonts_.small, line, cx + 64, y + 29, cx + cw - 16 - 54, y + 45, DT_LEFT | DT_END_ELLIPSIS,
-                theme_.text2);
         } else {
-            const std::wstring label = i == 3 ? L"Open folder" : L"Open";
-            const int bw = std::max(76, text_w(fonts_.button, label) + 34);
-            const int bl = cx + cw - 16 - bw;
-            const Action action = i == 3 ? Action::OpenDataFolder : Action::OpenGithub;
-            txt(c, fonts_.small, line, cx + 64, y + 29, bl - 12, y + 45, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
-            draw_button(c, bl, y + 13, bw, 30, label, ButtonStyle::Secondary, Key{ action, 0 }, false);
+            const bool on = i == 0 ? settings_.start_with_windows : settings_.check_updates_on_start;
+            const int toggle_x = left_x + left_w - 18 - 42;
+            const int toggle_y = row_y + (kSetPrefRowH - 24) / 2;
+            draw_switch(toggle_x, toggle_y, on);
+            text_r = toggle_x - 12;
         }
-        if (mode_row) {
-            // Per-app start-mode card (Auto | Silent | Minimized | Off): the
-            // override each app follows instead of the global mode above.
-            const int card_y = y + 64;
-            pill(c, cx, card_y, cx + cw, card_y + 172, 12, theme_.card, theme_.border);
-            static const wchar_t* const kAppModes[4] = { L"Auto", L"Silent", L"Minimized", L"Off" };
-            const int seg_w = 62, seg_gap = 8;
-            const int group_l = cx + cw - 16 - (4 * seg_w + 3 * seg_gap);
-            for (int app = 0; app < kAppCount; ++app) {
-                const int ry = card_y + 6 + app * 32;
-                const core::AppInfo& info = core::app_at(app);
-                icons_.draw(c, AppIcons::app_resource(app), S(cx + 16), S(ry + 6), S(20),
-                            apps_[static_cast<size_t>(app)].installed.installed);
-                txt(c, fonts_.small_strong, info.name, cx + 44, ry + 5, group_l - 12, ry + 27, DT_LEFT,
-                    theme_.text);
-                const int current = settings_.app_start_mode[static_cast<size_t>(app)] + 1;
-                for (int choice = 0; choice < 4; ++choice) {
-                    const int l = group_l + choice * (seg_w + seg_gap);
-                    const bool active = choice == current;
-                    const bool seg_hover =
-                        !active && hover_ == Key{ Action::SetAppStartMode, app * 4 + choice };
-                    if (active)
-                        pill(c, l, ry + 5, l + seg_w, ry + 27, 6, theme_.accent, kNoEdge);
-                    else
-                        pill(c, l, ry + 5, l + seg_w, ry + 27, 6,
-                             seg_hover ? style_hover_fill(theme_) : theme_.control, theme_.border);
-                    txt(c, fonts_.small_strong, kAppModes[choice], l, ry + 5, l + seg_w, ry + 27, DT_CENTER,
-                        active ? theme_.on_accent : theme_.text2);
-                }
+        txt(c, fonts_.small, line, left_x + 64, row_y + 34, text_r, row_y + 52,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        if (i < 2)
+            c.fill_rect(S(left_x + 16), S(row_y + kSetPrefRowH - 1), S(left_x + left_w - 16),
+                        S(row_y + kSetPrefRowH), blend_color(theme_.card, theme_.border, 0.65));
+    }
+
+    // Per-app start-mode card (Auto | Silent | Minimized | Off).
+    {
+        pill(c, left_x, kSetAppsY, left_x + left_w, kSetAppsY + kSetAppsH, 12, theme_.card,
+             theme_.border);
+        static const wchar_t* const kAppModes[4] = { L"Auto", L"Silent", L"Minimized", L"Off" };
+        const int group_l =
+            left_x + left_w - 18 - (4 * kSetAppSegW + 3 * kSetAppSegGap);
+        for (int app = 0; app < kAppCount; ++app) {
+            const int ry = kSetAppsY + kSetAppsPad + app * kSetAppRowH;
+            const core::AppInfo& info = core::app_at(app);
+            icons_.draw(c, AppIcons::app_resource(app), S(left_x + 16), S(ry + (kSetAppRowH - 20) / 2),
+                        S(20), apps_[static_cast<size_t>(app)].installed.installed);
+            txt(c, fonts_.body_strong, info.name, left_x + 48, ry, group_l - 12, ry + kSetAppRowH,
+                DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+            const int current = settings_.app_start_mode[static_cast<size_t>(app)] + 1;
+            const int seg_y = ry + (kSetAppRowH - kSetAppSegH) / 2;
+            for (int choice = 0; choice < 4; ++choice) {
+                const int l = group_l + choice * (kSetAppSegW + kSetAppSegGap);
+                const bool active = choice == current;
+                const bool seg_hover =
+                    !active && hover_ == Key{ Action::SetAppStartMode, app * 4 + choice };
+                if (active)
+                    pill(c, l, seg_y, l + kSetAppSegW, seg_y + kSetAppSegH, 6, theme_.accent, kNoEdge);
+                else
+                    pill(c, l, seg_y, l + kSetAppSegW, seg_y + kSetAppSegH, 6,
+                         seg_hover ? style_hover_fill(theme_) : theme_.control, theme_.border);
+                txt(c, fonts_.small_strong, kAppModes[choice], l, seg_y, l + kSetAppSegW,
+                    seg_y + kSetAppSegH, DT_CENTER, active ? theme_.on_accent : theme_.text2);
             }
-            y = 464 - (56 + 8);
         }
-        y += 56 + 8;
+    }
+
+    // ---- Right column: LightSuite updates + readiness ----------------------
+    const int up_y = kSetUpdateY;
+    pill(c, right_x, up_y, right_x + right_w, up_y + kSetUpdateH, 12, theme_.card, theme_.border);
+    draw_glyph_tile(c, right_x + 16, up_y + 16, kGlyphSync);
+    txt(c, fonts_.card_title, L"LightSuite updates", right_x + 64, up_y + 18,
+        right_x + right_w - 16, up_y + 40, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+
+    const bool dev = platform::suite_dev_mode();
+    const bool self_job = job_active_ && job_type_ == JobType::SelfUpdate;
+    const bool available = suite_update_available() && suite_update_ready();
+    std::wstring status, hint;
+    COLORREF status_color = theme_.text;
+    bool show_progress = false;
+    int progress = -1;
+    if (dev) {
+        status = L"DEV build";
+        status_color = theme_.text2;
+        hint = L"Network checks, downloads and installs are disabled.";
+    } else if (self_job) {
+        if (job_status_.rfind(L"Downloading", 0) == 0) {
+            status = L"Downloading update\u2026";
+            if (job_percent_ >= 0)
+                status += L" " + std::to_wstring(job_percent_) + L"%";
+            status_color = theme_.accent;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Fetching the setup from GitHub Releases.";
+            show_progress = job_percent_ >= 0;
+            progress = job_percent_;
+        } else if (job_status_.rfind(L"Verifying", 0) == 0) {
+            status = L"Verifying download\u2026";
+            status_color = theme_.accent;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checking the SHA-256 checksum.";
+        } else {
+            status = L"Installing update\u2026";
+            status_color = theme_.accent;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". LightSuite closes and restarts automatically.";
+        }
+    } else if (checking_) {
+        status = L"Checking for updates\u2026";
+        status_color = theme_.text2;
+        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Contacting GitHub Releases.";
+    } else if (!suite_install_error_.empty()) {
+        status = suite_install_error_;
+        status_color = theme_.bad;
+        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Click the button to retry the update.";
+    } else if (available) {
+        status = L"Update available: v" + core::format_version(suite_release_.version);
+        status_color = theme_.accent;
+        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Downloads, verifies SHA-256, then installs.";
+    } else if (suite_checked_ && suite_release_error_ && !suite_release_ok_) {
+        status = L"Could not check for updates";
+        status_color = theme_.text2;
+        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Check your connection and try again.";
+    } else if (suite_checked_) {
+        status = L"You're up to date";
+        status_color = theme_.good;
+        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checks GitHub Releases on start.";
+    } else {
+        status = L"Not checked yet";
+        status_color = theme_.text2;
+        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checks GitHub Releases on start.";
+    }
+    txt(c, fonts_.body_strong, status, right_x + 16, up_y + 56, right_x + right_w - 16, up_y + 78,
+        DT_LEFT | DT_END_ELLIPSIS, status_color);
+    txt(c, fonts_.small, hint, right_x + 16, up_y + 80, right_x + right_w - 16, up_y + 96,
+        DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+    if (show_progress) {
+        const int bar_l = right_x + 16;
+        const int bar_r = right_x + right_w - 16;
+        const int pct = std::max(0, std::min(100, progress));
+        c.round_fill(S(bar_l), S(up_y + 106), S(bar_r), S(up_y + 111), S(2),
+                     blend_color(theme_.control, theme_.border, 0.5));
+        if (pct > 0) {
+            const int fill_r = bar_l + std::max(4, (bar_r - bar_l) * pct / 100);
+            c.round_fill(S(bar_l), S(up_y + 106), S(fill_r), S(up_y + 111), S(2), theme_.accent);
+        }
+    }
+    {
+        const std::wstring label = suite_update_label();
+        const int bw = std::max(120, text_w(fonts_.button, label) + 34);
+        const int bl = right_x + right_w - 16 - bw;
+        const bool enabled = suite_update_enabled();
+        const ButtonStyle bs = (available && enabled) ? ButtonStyle::Primary : ButtonStyle::Secondary;
+        draw_button(c, bl, up_y + 118, bw, 32, label, bs, Key{ Action::SuiteUpdateAction, 0 }, !enabled);
+    }
+
+    // Installation & readiness card (LightSuite-appropriate checks).
+    {
+        const platform::SuiteReadiness ready = platform::inspect_suite_readiness();
+        const int rd_y = kSetReadyY;
+        pill(c, right_x, rd_y, right_x + right_w, rd_y + kSetReadyH, 12, theme_.card, theme_.border);
+        txt(c, fonts_.card_title, L"Installation & readiness", right_x + 16, rd_y + 14,
+            right_x + right_w - 16, rd_y + 34, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        std::wstring summary;
+        COLORREF summary_color = theme_.text2;
+        if (ready.dev_mode) {
+            summary = L"DEV build \u00B7 isolated data";
+        } else if (ready.installed_for_all_users && ready.uninstaller_present) {
+            summary = L"Ready \u00B7 installed for all users";
+            summary_color = theme_.good;
+        } else if (ready.installed_for_all_users) {
+            summary = L"Attention \u00B7 uninstaller missing";
+            summary_color = theme_.bad;
+        } else {
+            summary = L"Ready \u00B7 portable or custom folder";
+            summary_color = theme_.warn;
+        }
+        txt(c, fonts_.body_strong, summary, right_x + 16, rd_y + 40, right_x + right_w - 16, rd_y + 62,
+            DT_LEFT | DT_END_ELLIPSIS, summary_color);
+        const std::wstring details = L"v" + ready.version + L" \u00B7 " +
+                                     (ready.uninstaller_present ? L"Uninstaller present" : L"No uninstaller") +
+                                     L" \u00B7 " + (ready.data_dir_exists ? L"Data ready" : L"Data not created");
+        txt(c, fonts_.small, details, right_x + 16, rd_y + 66, right_x + right_w - 16, rd_y + 82,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        txt(c, fonts_.small, L"Install: " + ready.exe_dir, right_x + 16, rd_y + 88, right_x + right_w - 16,
+            rd_y + 104, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        txt(c, fonts_.small, L"Data: " + ready.data_dir, right_x + 16, rd_y + 108, right_x + right_w - 16,
+            rd_y + 124, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+    }
+
+    // Right column bottom rows: data folder + GitHub.
+    for (int i = 0; i < 2; ++i) {
+        const int y = kSetLinkY + i * (kSetLinkH + kSetLinkGap);
+        pill(c, right_x, y, right_x + right_w, y + kSetLinkH, 12, theme_.card, theme_.border);
+        draw_glyph_tile(c, right_x + 16, y + 11, i == 0 ? kGlyphFolder : kGlyphLink);
+        const std::wstring title = i == 0 ? L"Data folder" : L"LightSuite on GitHub";
+        const std::wstring line = i == 0 ? platform::suite_data_dir() : L"github.com/LightSuite";
+        const std::wstring label = i == 0 ? L"Open folder" : L"Open";
+        const int bw = std::max(i == 0 ? 76 : 72, text_w(fonts_.button, label) + 34);
+        const int bl = right_x + right_w - 16 - bw;
+        txt(c, fonts_.card_title, title, right_x + 64, y + 9, right_x + right_w - 24, y + 26,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        txt(c, fonts_.small, line, right_x + 64, y + 29, bl - 10, y + 45, DT_LEFT | DT_END_ELLIPSIS,
+            theme_.text2);
+        draw_button(c, bl, y + 13, bw, 30, label, ButtonStyle::Secondary,
+                    Key{ i == 0 ? Action::OpenDataFolder : Action::OpenGithub, 0 }, false);
     }
 }
 
@@ -3255,6 +3604,10 @@ void MainWindow::show_tray_menu()
         return;
     AppendMenuW(menu, MF_STRING, 1, L"Open LightSuite");
     AppendMenuW(menu, MF_STRING | ((busy() || checking_) ? MF_GRAYED : 0), 2, L"Check for updates");
+    if (suite_update_available() && suite_update_ready()) {
+        const std::wstring label = L"Update LightSuite to v" + core::format_version(suite_release_.version);
+        AppendMenuW(menu, MF_STRING | (busy() ? MF_GRAYED : 0), 4, label.c_str());
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 3, L"Quit LightSuite");
     POINT pt{};
@@ -3269,6 +3622,9 @@ void MainWindow::show_tray_menu()
     } else if (cmd == 2) {
         if (!busy())
             start_check(true, true);
+    } else if (cmd == 4) {
+        if (!busy())
+            start_self_update_job();
     } else if (cmd == 3) {
         quit_app();
     }
@@ -3574,6 +3930,8 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
     const int upd = update_count();
     if (upd > 0)
         sub += L" \u00B7 " + std::to_wstring(upd) + (upd == 1 ? L" update" : L" updates");
+    if (suite_update_available() && suite_update_ready())
+        sub += L" \u00B7 LightSuite v" + core::format_version(suite_release_.version);
     txt(c, fonts_.small, sub, 50, 27, 300, 41, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
 
     const Key check_key{ Action::CheckUpdates, 0 };

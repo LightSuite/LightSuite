@@ -146,6 +146,7 @@ struct JobCallbacks {
 struct JobResult {
     bool ok = false;
     bool canceled = false;
+    bool restart_self = false;      // portable self-update spawned its relaunch
     std::wstring message;           // empty on success
 };
 
@@ -160,5 +161,26 @@ JobResult install_release(const core::AppInfo& app, const core::ReleaseAsset& as
 // and waits for the uninstall to finish.
 JobResult uninstall_app(const core::AppInfo& app, const InstalledInfo& info,
                         JobCallbacks callbacks);
+
+// ------------------------------------------------------------------ self update
+// Downloads the LightSuite release asset, verifies its .sha256 sidecar, then
+// runs the setup elevated/unattended (which closes and relaunches the hub) or
+// installs the portable zip fallback and schedules a relaunch. Blocks until
+// the download/verify/install attempt finishes. Walled off in DEV.
+JobResult install_self_update(const core::ReleaseAsset& asset, JobCallbacks callbacks);
+// Starts a new LightSuite executable that waits for this process to exit.
+bool start_self_relaunch(const std::wstring& exe_path);
+
+// Hub installation/readiness snapshot shown in Settings (read-only).
+struct SuiteReadiness {
+    bool dev_mode = false;
+    bool installed_for_all_users = false;
+    bool uninstaller_present = false;
+    bool data_dir_exists = false;
+    std::wstring version;
+    std::wstring exe_dir;
+    std::wstring data_dir;
+};
+SuiteReadiness inspect_suite_readiness();
 
 } // namespace platform

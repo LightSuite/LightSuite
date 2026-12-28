@@ -3,8 +3,8 @@
 // Modes:
 //   (no args)                     Installer UI (asInvoker; elevates on Install)
 //   --uninstall                   Uninstaller UI
-//   --unattended [--dir <path>] [--no-system] [--no-shortcuts]
-//                                 Silent install for QA/automation
+//   --unattended [--dir <path>] [--no-system] [--no-shortcuts] [--relaunch]
+//                                 Silent install for QA/automation (self-elevates)
 //   --uninstall-continue <dir> <0|1>
 //                                 Internal: cleanup step run from a temp copy
 //   --elevated                    Internal: marks the elevated relaunch
@@ -57,6 +57,7 @@ struct Options {
     bool no_desktop = false;
     bool no_startmenu = false;
     bool no_launch = false;
+    bool relaunch = false;
     std::wstring dir_override;
     std::wstring uninstall_dir;
     bool uninstall_remove_data = false;
@@ -155,6 +156,18 @@ std::wstring startmenu_lnk()
     return join_ws(dir, L"LightSuite.lnk");
 }
 
+std::wstring public_desktop_lnk()
+{
+    std::wstring dir = known_folder(FOLDERID_PublicDesktop);
+    return dir.empty() ? std::wstring() : join_ws(dir, L"LightSuite.lnk");
+}
+
+std::wstring common_startmenu_lnk()
+{
+    std::wstring dir = known_folder(FOLDERID_CommonPrograms);
+    return dir.empty() ? std::wstring() : join_ws(dir, L"LightSuite.lnk");
+}
+
 bool is_elevated()
 {
     HANDLE token = nullptr;
@@ -214,8 +227,17 @@ bool write_payload(const std::wstring& target, std::wstring& error)
         error = L"Could not read the installer payload.";
         return false;
     }
-    HANDLE f = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                           nullptr);
+    HANDLE f = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        f = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                        nullptr);
+        if (f != INVALID_HANDLE_VALUE)
+            break;
+        const DWORD e = GetLastError();
+        if (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED)
+            break;
+        Sleep(120);
+    }
     if (f == INVALID_HANDLE_VALUE) {
         error = L"Could not write " + target +
                 L". If LightSuite is running, close it and try again.";
@@ -359,6 +381,12 @@ bool install_product(const std::wstring& dir, bool create_desktop, bool create_s
     if (create_startmenu)
         create_link(startmenu_lnk(), exe, dir, L"LightSuite - hub for the Light apps", exe);
     if (elevated_allowed_system) {
+        const std::wstring public_desktop = public_desktop_lnk();
+        if (create_desktop && !public_desktop.empty())
+            create_link(public_desktop, exe, dir, L"LightSuite - hub for the Light apps", exe);
+        const std::wstring common_menu = common_startmenu_lnk();
+        if (create_startmenu && !common_menu.empty())
+            create_link(common_menu, exe, dir, L"LightSuite - hub for the Light apps", exe);
         wchar_t date[16] = L"";
         SYSTEMTIME st{};
         GetLocalTime(&st);
@@ -394,7 +422,14 @@ bool uninstall_cleanup(const std::wstring& dir, bool remove_data, bool remove_sy
     bool ok = true;
     if (!delete_file_if_exists(desktop_lnk()) || !delete_file_if_exists(startmenu_lnk()))
         ok = false;
+    const std::wstring public_desktop = public_desktop_lnk();
+    if (!public_desktop.empty() && !delete_file_if_exists(public_desktop))
+        ok = false;
+    const std::wstring common_menu = common_startmenu_lnk();
+    if (!common_menu.empty() && !delete_file_if_exists(common_menu))
+        ok = false;
     reg_delete_value(HKEY_CURRENT_USER, kRunKey, L"LightSuite");
+    reg_delete_value(HKEY_LOCAL_MACHINE, kRunKey, L"LightSuite");
     if (remove_system)
         reg_delete_tree(HKEY_LOCAL_MACHINE, kUninstallKey);
     if (remove_data) {
@@ -472,6 +507,34 @@ bool elevate_and_relaunch(const std::wstring& extra_args)
     if (sei.hProcess)
         CloseHandle(sei.hProcess);
     return true;
+}
+
+// Runs this exe elevated (one UAC prompt), waits for it and returns its exit
+// code. 2 = elevation denied, 1 = could not start.
+int elevate_and_relaunch_wait(const std::wstring& extra_args)
+{
+    const std::wstring self = module_path();
+    std::wstring args = extra_args;
+    if (!args.empty())
+        args.push_back(L' ');
+    args += L"--elevated";
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"runas";
+    sei.lpFile = self.c_str();
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei))
+        return GetLastError() == ERROR_CANCELLED ? 2 : 1;
+    if (!sei.hProcess)
+        return 0;
+    WaitForSingleObject(sei.hProcess, INFINITE);
+    DWORD code = 1;
+    if (!GetExitCodeProcess(sei.hProcess, &code))
+        code = 1;
+    CloseHandle(sei.hProcess);
+    return static_cast<int>(code);
 }
 
 std::wstring parent_dir(const std::wstring& path)
@@ -908,6 +971,8 @@ Options parse_options()
             o.no_startmenu = true;
         else if (a == L"--no-launch")
             o.no_launch = true;
+        else if (a == L"--relaunch")
+            o.relaunch = true;
         else if (a == L"--remove-data")
             o.uninstall_remove_data = true;
         else if (a == L"--auto")
@@ -960,6 +1025,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
 
     if (g_opt.unattended) {
+        if (!g_opt.elevated && !g_opt.no_system) {
+            // One-time self-elevation for unattended installs/uninstalls so
+            // the all-users install, shortcuts and uninstall entry are applied.
+            std::wstring args = L"--unattended";
+            if (g_opt.uninstall_mode)
+                args += L" --uninstall";
+            if (g_opt.no_shortcuts)
+                args += L" --no-shortcuts";
+            if (g_opt.no_desktop)
+                args += L" --no-desktop";
+            if (g_opt.no_startmenu)
+                args += L" --no-startmenu";
+            if (g_opt.no_launch)
+                args += L" --no-launch";
+            if (g_opt.relaunch)
+                args += L" --relaunch";
+            if (g_opt.uninstall_remove_data)
+                args += L" --remove-data";
+            if (!g_opt.dir_override.empty())
+                args += L" --dir \"" + g_opt.dir_override + L"\"";
+            return elevate_and_relaunch_wait(args);
+        }
         if (g_opt.uninstall_mode) {
             const std::wstring dir = !g_opt.dir_override.empty() ? g_opt.dir_override
                                       : !g_opt.uninstall_dir.empty() ? g_opt.uninstall_dir
@@ -972,6 +1059,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         bool error = false;
         const bool ok = install_product(dir, !g_opt.no_shortcuts, !g_opt.no_shortcuts,
                                         !g_opt.no_system && g_opt.elevated, status, error);
+        if (ok && g_opt.relaunch && !g_opt.no_launch) {
+            launch_app_unelevated(join_ws(dir, L"LightSuite.exe"));
+            // Hub self-update: remove the downloaded setup once this process exits.
+            wchar_t cmd[MAX_PATH + 64] = L"";
+            swprintf(cmd, std::size(cmd), L"cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q \"%ls\"",
+                     module_path().c_str());
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            std::vector<wchar_t> mutable_cmd(cmd, cmd + wcslen(cmd));
+            mutable_cmd.push_back(L'\0');
+            if (CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                               nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
         return ok ? 0 : 1;
     }
 

@@ -21,7 +21,32 @@ $libs = @('-lgdiplus','-ldwrite','-lgdi32','-luser32','-lshell32','-lshlwapi',
     '-lole32','-loleaut32','-luuid','-ladvapi32','-ldwmapi','-lcomctl32',
     '-lwinhttp','-lbcrypt','-lversion')
 $linkCommon = @('-std=c++17','-O2','-municode','-mwindows',
-    '-specs=scripts\no-default-manifest.specs','-static-libgcc','-static-libstdc++')
+    '-specs=scripts\no-default-manifest.specs','-static')
+
+function Assert-StaticRuntime([string]$exe) {
+    $imports = & objdump -p $exe | Select-String -Pattern 'DLL Name:'
+    if ($LASTEXITCODE -ne 0) { throw "objdump failed for $exe" }
+    $bad = @($imports | Where-Object { $_.Line -match '(libwinpthread|libgcc|libstdc\+\+)' })
+    if ($bad.Count -gt 0) {
+        throw "non-static runtime import in $exe`: $($bad[0].Line.Trim())"
+    }
+}
+
+function Assert-ManifestVersion([string]$root) {
+    $header = Get-Content (Join-Path $root 'src\app_version.h') -Raw
+    if ($header -notmatch 'LIGHTSUITE_VERSION_MAJOR\s+(\d+)\s+#define\s+LIGHTSUITE_VERSION_MINOR\s+(\d+)\s+#define\s+LIGHTSUITE_VERSION_PATCH\s+(\d+)') {
+        throw 'Could not parse version macros from src\app_version.h'
+    }
+    $want = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+    foreach ($manifest in @('resources\app.manifest', 'src\setup\setup.manifest')) {
+        $text = Get-Content (Join-Path $root $manifest) -Raw
+        if ($text -notmatch 'assemblyIdentity[^>]*\bversion="([^"]+)"' -or $Matches[1] -ne $want) {
+            throw "$manifest version does not match app_version.h ($want)"
+        }
+    }
+}
+
+Assert-ManifestVersion $Root
 
 function Get-ObjPath([string]$src) {
     $rel = $src.Replace($Root + '\', '')
@@ -97,14 +122,14 @@ function Needs-Resource([string]$out, [string[]]$inputs) {
     if (-not (Test-Path $out)) { return $true }
     $t = (Get-Item $out).LastWriteTime
     foreach ($i in $inputs) {
-        if ((Test-Path $i) -and ((Get-Item $i).LastWriteTime -gt $t)) { return $true }
+        if ((Test-Path $i) -and ((Get-Item $i).LastWriteTime -ge $t)) { return $true }
     }
     return $false
 }
 
 # ---- 1. Resources ----
 $res = Join-Path $Build 'lightsuite.res'
-$resInputs = @('resources\LightSuite.rc', 'resources\lightsuite.ico', 'src\app_version.h', 'src\app.manifest')
+$resInputs = @('resources\LightSuite.rc', 'resources\lightsuite.ico', 'src\app_version.h', 'resources\app.manifest')
 if (Needs-Resource $res $resInputs) {
     Write-Host '  RC resources\LightSuite.rc'
     & windres -I src -I resources resources\LightSuite.rc -O coff -o $res
@@ -128,8 +153,9 @@ if (-not $SkipTests) {
     if (Test-NeedsLink $testExe ($coreObjs + $testObjs)) {
         Write-Host '  LINK build\LightSuite-tests.exe'
         $linkArgs = @($coreObjs) + @($testObjs) + @('-o', $testExe)
-        & g++ @cxxflags @linkArgs
+        & g++ @cxxflags -static @linkArgs
         if ($LASTEXITCODE -ne 0) { throw 'tests link failed' }
+        Assert-StaticRuntime $testExe
     }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
@@ -139,8 +165,9 @@ if (-not $SkipTests) {
     if (Test-NeedsLink $linkTestExe ($linkTestObjs + @($linkObj))) {
         Write-Host '  LINK build\LightLink-tests.exe'
         $linkArgs = @($linkTestObjs) + @($linkObj) + @('-o', $linkTestExe)
-        & g++ @cxxflags @linkArgs
+        & g++ @cxxflags -static @linkArgs
         if ($LASTEXITCODE -ne 0) { throw 'lightlink tests link failed' }
+        Assert-StaticRuntime $linkTestExe
     }
     & $linkTestExe
     if ($LASTEXITCODE -ne 0) { throw 'lightlink tests failed' }
@@ -164,6 +191,7 @@ if (Test-NeedsLink $appExe $appInputs) {
     $linkArgs = $appInputs + @('-o', $appExe)
     & g++ @linkCommon @linkArgs @libs
     if ($LASTEXITCODE -ne 0) { throw 'app link failed' }
+    Assert-StaticRuntime $appExe
 } else {
     Write-Host 'app up to date'
 }
@@ -197,6 +225,7 @@ if (Test-NeedsLink $setupExe ($setupObjs + $setupUiObjs + @($setupRes))) {
     $linkArgs = @($setupObjs) + @($setupUiObjs) + @($setupRes, '-o', $setupExe)
     & g++ @linkCommon @linkArgs @libs
     if ($LASTEXITCODE -ne 0) { throw 'setup link failed' }
+    Assert-StaticRuntime $setupExe
 }
 
 # 6. Windowless render harness (tests only; unity-includes main_window.cpp).
@@ -205,9 +234,10 @@ $renderExe = Join-Path $Build 'LightSuiteRender.exe'
 $renderInputs = @($renderObjs) + @($coreObjs) + @($platformObjs) + @($uiWithoutMainWindow) + @($linkObj, $res)
 if (Test-NeedsLink $renderExe $renderInputs) {
     Write-Host '  LINK build\LightSuiteRender.exe'
-    $linkArgs = @('-std=c++17','-O2','-specs=scripts\no-default-manifest.specs','-static-libgcc','-static-libstdc++') + $renderInputs + @('-o', $renderExe)
+    $linkArgs = @('-std=c++17','-O2','-specs=scripts\no-default-manifest.specs','-static') + $renderInputs + @('-o', $renderExe)
     & g++ @linkArgs @libs
     if ($LASTEXITCODE -ne 0) { throw 'render link failed' }
+    Assert-StaticRuntime $renderExe
 }
 
 Write-Host 'BUILD_OK'

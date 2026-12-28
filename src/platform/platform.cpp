@@ -1259,4 +1259,39 @@ bool shell_open_url(const std::wstring& url) {
     return reinterpret_cast<INT_PTR>(rc) > 32;
 }
 
+SuiteReadiness inspect_suite_readiness() {
+    SuiteReadiness r;
+    r.dev_mode = suite_dev_mode();
+    r.exe_dir = exe_dir();
+    r.data_dir = suite_data_dir();
+    r.data_dir_exists = dir_exists(r.data_dir);
+    const std::wstring ver = file_version(exe_path());
+    r.version = ver.empty() ? std::wstring(LIGHTSUITE_VERSION_WIDE) : ver;
+    const std::wstring program_files = detail::known_folder(FOLDERID_ProgramFiles, L"ProgramFiles");
+    if (!program_files.empty() && !r.exe_dir.empty()) {
+        const std::wstring expected = join_path(program_files, L"LightSuite");
+        r.installed_for_all_users = detail::iequals(r.exe_dir, expected);
+    }
+    r.uninstaller_present = file_exists(join_path(r.exe_dir, L"Uninstall.exe"));
+    return r;
+}
+
+bool start_self_relaunch(const std::wstring& exe_path) {
+    if (!suite_can_mutate()) return false; // DEV: never spawn replacement binaries
+    if (exe_path.empty() || !file_exists(exe_path)) return false;
+    std::wstring cmd = L"\"" + exe_path + L"\" --wait-pid " + std::to_wstring(GetCurrentProcessId());
+    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back(L'\0');
+    const std::wstring workdir = parent_path(exe_path);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe_path.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        workdir.empty() ? nullptr : workdir.c_str(), &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 } // namespace platform

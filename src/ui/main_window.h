@@ -67,6 +67,7 @@ private:
         NavSettings,
         HeroPrimary,
         CheckUpdates,
+        SuiteUpdateAction,
         CardAction,
         OpenApp,
         CloseApp,
@@ -118,7 +119,7 @@ private:
         CleanerBoostYes,
         CleanerBoostNo,
     };
-    enum class JobType { None, Install, Uninstall };
+    enum class JobType { None, Install, Uninstall, SelfUpdate };
 
     struct Hot {
         RECT r{}; // logical client pixels
@@ -195,6 +196,7 @@ private:
     struct JobOutcome {
         bool ok = false;
         bool canceled = false;
+        bool restart_self = false;
         std::wstring message;
         int index = -1;
         JobType type = JobType::None;
@@ -253,6 +255,12 @@ private:
     void start_next_queued();
     void start_install_job(int app, bool updating);
     void start_uninstall_job(int app);
+    void start_self_update_job();
+    void activate_suite_update();
+    bool suite_update_available() const;
+    bool suite_update_ready() const;
+    bool suite_update_enabled() const;
+    std::wstring suite_update_label() const;
     void finish_batch();
     void set_notice(const std::wstring& text, bool error);
     void clear_notice();
@@ -328,6 +336,8 @@ private:
     // members
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
+    HICON icon_big_ = nullptr;
+    HICON icon_small_ = nullptr;
     HWND quick_hwnd_ = nullptr;
     HWND splash_hwnd_ = nullptr;
     DWORD startup_tick_ = 0;
@@ -374,6 +384,14 @@ private:
     // catalog check
     bool checking_ = false;
     int check_seq_ = 0;
+
+    // LightSuite hub self-update (index kAppCount in the release check)
+    core::ReleaseInfo suite_release_;
+    bool suite_release_ok_ = false;
+    bool suite_release_error_ = false;
+    bool suite_checked_ = false;
+    std::wstring suite_release_message_;
+    std::wstring suite_install_error_;
 
     // jobs
     bool job_active_ = false;

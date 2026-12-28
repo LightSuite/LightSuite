@@ -141,6 +141,138 @@ void remove_run_entries_containing(const std::wstring& needle) {
     RegCloseKey(key);
 }
 
+bool download_and_verify(const core::ReleaseAsset& asset, const JobCallbacks& callbacks,
+                         std::wstring& download_path, JobResult& result) {
+    download_path.clear();
+    std::wstring local_name = file_name(asset.name);
+    if (local_name.empty()) {
+        result.message = L"The release asset has no name.";
+        return false;
+    }
+    download_path = join_path(downloads_dir(), local_name);
+
+    // 1. Download
+    std::wstring download_status = L"Downloading " + asset.name;
+    report(callbacks, download_status, 0);
+    if (is_canceled(callbacks)) {
+        result.canceled = true;
+        return false;
+    }
+    std::wstring error;
+    bool was_canceled = false;
+    bool downloaded = http_download_file(
+        asset.url, download_path,
+        [&](int percent) { report(callbacks, download_status, percent); },
+        callbacks.canceled, error, was_canceled);
+    if (was_canceled || is_canceled(callbacks)) {
+        if (downloaded) delete_file_quiet(download_path);
+        download_path.clear();
+        result.canceled = true;
+        result.message.clear();
+        return false;
+    }
+    if (!downloaded) {
+        download_path.clear();
+        result.message = error.empty() ? L"The download failed." : error;
+        return false;
+    }
+
+    // 2. Verify the SHA-256 sidecar
+    report(callbacks, L"Verifying " + asset.name, -1);
+    std::string sidecar;
+    std::wstring sidecar_error;
+    std::string expected;
+    if (!http_get_text(asset.url + L".sha256", sidecar, sidecar_error) ||
+        !parse_sha256_sidecar(sidecar, expected)) {
+        delete_file_quiet(download_path);
+        download_path.clear();
+        result.message = L"Could not verify the download.";
+        return false;
+    }
+    if (is_canceled(callbacks)) {
+        delete_file_quiet(download_path);
+        download_path.clear();
+        result.canceled = true;
+        return false;
+    }
+    std::string actual;
+    std::wstring hash_error;
+    if (!sha256_file(download_path, actual, hash_error) ||
+        !detail::iequals(detail::widen(actual), detail::widen(expected))) {
+        delete_file_quiet(download_path);
+        download_path.clear();
+        result.message = L"The download is corrupt (SHA-256 mismatch).";
+        return false;
+    }
+    return true;
+}
+
+bool is_allowed_self_url(const std::wstring& url) {
+    static const std::wstring prefix = L"https://github.com/LightSuite/LightSuite/releases/download/";
+    return url.rfind(prefix, 0) == 0 && url.find(L"..") == std::wstring::npos;
+}
+
+bool install_self_portable(const std::wstring& download_path, const JobCallbacks& callbacks,
+                           JobResult& result) {
+    report(callbacks, L"Installing LightSuite", -1);
+    std::wstring target = join_path(programs_dir(), L"LightSuite");
+    std::wstring staging_parent = join_path(suite_data_dir(), L"staging");
+    std::wstring stage = join_path(staging_parent, L"suite");
+    remove_tree(stage);
+    if (is_canceled(callbacks)) {
+        delete_file_quiet(download_path);
+        result.canceled = true;
+        return false;
+    }
+    std::wstring error;
+    if (!detail::extract_zip(download_path, stage, error)) {
+        remove_tree(stage);
+        delete_file_quiet(download_path);
+        result.message = error;
+        return false;
+    }
+    const std::wstring target_parent = parent_path(target);
+    if (!target_parent.empty() && !ensure_dir(target_parent)) {
+        remove_tree(stage);
+        delete_file_quiet(download_path);
+        result.message = L"Could not create the install folder.";
+        return false;
+    }
+    if (dir_exists(target) || file_exists(target)) {
+        if (!remove_tree(target)) {
+            remove_tree(stage);
+            delete_file_quiet(download_path);
+            result.message = L"Could not replace the existing installation.";
+            return false;
+        }
+    }
+    bool moved = MoveFileExW(stage.c_str(), target.c_str(), 0) != FALSE;
+    if (!moved) {
+        error.clear();
+        if (!detail::copy_tree(stage, target, error)) {
+            remove_tree(target);
+            remove_tree(stage);
+            delete_file_quiet(download_path);
+            result.message = error.empty() ? L"Could not install files to the target folder." : error;
+            return false;
+        }
+        remove_tree(stage);
+    }
+    const std::wstring exe = join_path(target, L"LightSuite.exe");
+    const std::wstring desc = L"Hub for the Light apps";
+    const std::wstring desktop = detail::desktop_dir();
+    if (!desktop.empty())
+        detail::create_shortcut(join_path(desktop, L"LightSuite.lnk"), exe, target, desc, exe, L"");
+    const std::wstring programs = detail::start_menu_programs_dir();
+    if (!programs.empty())
+        detail::create_shortcut(join_path(programs, L"LightSuite.lnk"), exe, target, desc, exe, L"");
+    delete_file_quiet(download_path);
+    result.ok = true;
+    result.message.clear();
+    result.restart_self = start_self_relaunch(exe);
+    return true;
+}
+
 bool install_setup(const core::AppInfo& app, const std::wstring& download_path,
                    const JobCallbacks& callbacks, JobResult& result) {
     report(callbacks, L"Installing " + std::wstring(app.name ? app.name : L""), -1);
@@ -355,68 +487,8 @@ JobResult install_release(const core::AppInfo& app, const core::ReleaseAsset& as
     }
     std::wstring download_path;
     try {
-        std::wstring local_name = file_name(asset.name);
-        if (local_name.empty()) {
-            result.message = L"The release asset has no name.";
+        if (!download_and_verify(asset, callbacks, download_path, result))
             return result;
-        }
-
-        download_path = join_path(downloads_dir(), local_name);
-
-        // 1. Download
-        std::wstring download_status = L"Downloading " + asset.name;
-        report(callbacks, download_status, 0);
-        if (is_canceled(callbacks)) {
-            result.canceled = true;
-            return result;
-        }
-        std::wstring error;
-        bool was_canceled = false;
-        bool downloaded = http_download_file(
-            asset.url, download_path,
-            [&](int percent) { report(callbacks, download_status, percent); },
-            callbacks.canceled, error, was_canceled);
-        if (was_canceled || is_canceled(callbacks)) {
-            if (downloaded) delete_file_quiet(download_path);
-            result.canceled = true;
-            result.message.clear();
-            return result;
-        }
-        if (!downloaded) {
-            result.message = error.empty() ? L"The download failed." : error;
-            return result;
-        }
-
-        // 2. Verify the SHA-256 sidecar
-        report(callbacks, L"Verifying " + asset.name, -1);
-        std::string sidecar;
-        std::wstring sidecar_error;
-        std::string expected;
-        if (!http_get_text(asset.url + L".sha256", sidecar, sidecar_error) ||
-            !parse_sha256_sidecar(sidecar, expected)) {
-            delete_file_quiet(download_path);
-            result.message = L"Could not verify the download.";
-            return result;
-        }
-        if (is_canceled(callbacks)) {
-            delete_file_quiet(download_path);
-            result.canceled = true;
-            return result;
-        }
-        std::string actual;
-        std::wstring hash_error;
-        if (!sha256_file(download_path, actual, hash_error) ||
-            !detail::iequals(detail::widen(actual), detail::widen(expected))) {
-            delete_file_quiet(download_path);
-            result.message = L"The download is corrupt (SHA-256 mismatch).";
-            return result;
-        }
-        if (is_canceled(callbacks)) {
-            delete_file_quiet(download_path);
-            result.canceled = true;
-            return result;
-        }
-
         // 3. Install
         if (detail::iends_with(asset.name, L".exe")) {
             install_setup(app, download_path, callbacks, result);
@@ -431,6 +503,82 @@ JobResult install_release(const core::AppInfo& app, const core::ReleaseAsset& as
         result.ok = false;
         result.canceled = false;
         result.message = L"An unexpected error occurred during installation.";
+    }
+    return result;
+}
+
+JobResult install_self_update(const core::ReleaseAsset& asset, JobCallbacks callbacks) {
+    JobResult result;
+    if (platform::suite_dev_mode()) {
+        result.message = L"DEV build: updates are disabled.";
+        return result;
+    }
+    if (!is_allowed_self_url(asset.url)) {
+        result.message = L"Invalid update URL.";
+        return result;
+    }
+    const bool is_exe = detail::iends_with(asset.name, L".exe");
+    const bool is_zip = detail::iends_with(asset.name, L".zip");
+    if (!is_exe && !is_zip) {
+        result.message = L"Unsupported release asset type.";
+        return result;
+    }
+    std::wstring download_path;
+    try {
+        if (!download_and_verify(asset, callbacks, download_path, result))
+            return result;
+        if (is_canceled(callbacks)) {
+            delete_file_quiet(download_path);
+            result.canceled = true;
+            return result;
+        }
+        if (is_exe) {
+            report(callbacks, L"Installing LightSuite update", -1);
+            std::wstring error;
+            DWORD exit_code = 0;
+            LaunchFailure failure = run_elevated_and_wait(
+                download_path, L"--unattended --no-launch --relaunch", parent_path(download_path),
+                L"Could not start LightSuite Setup", error, exit_code);
+            if (failure == LaunchFailure::Cancelled) {
+                result.message = L"Elevation was canceled.";
+                delete_file_quiet(download_path);
+                return result;
+            }
+            if (failure == LaunchFailure::Other) {
+                result.message = error;
+                delete_file_quiet(download_path);
+                return result;
+            }
+            delete_file_quiet(download_path);
+            if (exit_code == 0) {
+                result.ok = true;
+                result.message.clear();
+                // If the hub survived the setup close (e.g. it is running from
+                // a path the setup did not replace), relaunch it explicitly.
+                const std::wstring program_files =
+                    detail::known_folder(FOLDERID_ProgramFiles, L"ProgramFiles");
+                if (!program_files.empty()) {
+                    const std::wstring target =
+                        join_path(join_path(program_files, L"LightSuite"), L"LightSuite.exe");
+                    if (file_exists(target))
+                        result.restart_self = start_self_relaunch(target);
+                }
+                return result;
+            }
+            if (exit_code == 2) {
+                result.message = L"Elevation was canceled.";
+                return result;
+            }
+            result.message = L"Setup failed (exit code " + std::to_wstring(exit_code) + L").";
+            return result;
+        }
+        install_self_portable(download_path, callbacks, result);
+    } catch (...) {
+        if (!download_path.empty()) delete_file_quiet(download_path);
+        result.ok = false;
+        result.canceled = false;
+        result.restart_self = false;
+        result.message = L"An unexpected error occurred during the update.";
     }
     return result;
 }

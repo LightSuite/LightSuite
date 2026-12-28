@@ -87,6 +87,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool quick_flag = false;
     bool dev_mode = exe_name_is_dev();
     std::wstring page;
+    DWORD wait_pid = 0;
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -107,6 +108,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 page = arg.substr(7);
             } else if (arg == L"--page" && i + 1 < argc) {
                 page = argv[++i];
+            } else if (arg == L"--wait-pid" && i + 1 < argc) {
+                wait_pid = static_cast<DWORD>(wcstoul(argv[++i], nullptr, 10));
             }
         }
         LocalFree(argv);
@@ -133,6 +136,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
 
     SetCurrentProcessExplicitAppUserModelID(identity.aumid);
+
+    if (wait_pid != 0) {
+        // Self-update relaunch: wait for the previous hub process to release
+        // its single-instance mutex and executable before continuing.
+        HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, wait_pid);
+        if (previous) {
+            WaitForSingleObject(previous, 15000);
+            CloseHandle(previous);
+        }
+    }
 
     if (version_flag) {
         write_console_line(identity.version_label);

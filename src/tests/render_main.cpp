@@ -66,6 +66,10 @@ struct State {
     bool job_ok = true;
     bool job_canceled = false;
     std::wstring job_message;
+    int self_update_calls = 0;
+    bool suite_all_users = true;
+    bool suite_uninstaller = true;
+    bool suite_data_ready = true;
     void reset() { *this = State{}; }
 };
 inline State& state()
@@ -102,6 +106,8 @@ void fake_write_release_cache(const std::wstring& repo, const std::string& json)
 bool fake_http_get_text(const std::wstring& url, std::string& out, std::wstring& error);
 JobResult fake_install_release(const core::AppInfo& app, const core::ReleaseAsset& asset, JobCallbacks callbacks);
 JobResult fake_uninstall_app(const core::AppInfo& app, const InstalledInfo& info, JobCallbacks callbacks);
+JobResult fake_install_self_update(const core::ReleaseAsset& asset, JobCallbacks callbacks);
+SuiteReadiness fake_inspect_suite_readiness();
 } // namespace platform
 
 #define suite_data_dir fake_render_data_dir
@@ -126,6 +132,8 @@ JobResult fake_uninstall_app(const core::AppInfo& app, const InstalledInfo& info
 #define http_get_text fake_http_get_text
 #define install_release fake_install_release
 #define uninstall_app fake_uninstall_app
+#define install_self_update fake_install_self_update
+#define inspect_suite_readiness fake_inspect_suite_readiness
 #define lightlink_read_state fake_lightlink_read_state
 #define lightlink_send_command fake_lightlink_send_command
 #define InvalidateRect fake_invalidate_rect
@@ -153,6 +161,8 @@ JobResult fake_uninstall_app(const core::AppInfo& app, const InstalledInfo& info
 #undef http_get_text
 #undef install_release
 #undef uninstall_app
+#undef install_self_update
+#undef inspect_suite_readiness
 #undef lightlink_read_state
 #undef lightlink_send_command
 
@@ -348,6 +358,38 @@ JobResult fake_uninstall_app(const core::AppInfo& app, const InstalledInfo& info
     r.ok = true;
     return r;
 }
+JobResult fake_install_self_update(const core::ReleaseAsset& asset, JobCallbacks callbacks)
+{
+    JobResult r;
+    fakes::State& s = fakes::state();
+    s.self_update_calls++;
+    if (callbacks.progress) {
+        callbacks.progress(L"Downloading " + asset.name, 55);
+        callbacks.progress(L"Verifying " + asset.name, -1);
+        callbacks.progress(L"Installing LightSuite update", -1);
+    }
+    if (!s.job_ok) {
+        r.ok = false;
+        r.canceled = s.job_canceled;
+        r.message = s.job_message.empty() ? L"Fake update failed." : s.job_message;
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+SuiteReadiness fake_inspect_suite_readiness()
+{
+    SuiteReadiness r;
+    const fakes::State& s = fakes::state();
+    r.installed_for_all_users = s.suite_all_users;
+    r.uninstaller_present = s.suite_uninstaller;
+    r.data_dir_exists = s.suite_data_ready;
+    r.version = LIGHTSUITE_VERSION_WIDE;
+    r.exe_dir = r.installed_for_all_users ? L"C:\\Program Files\\LightSuite"
+                                          : L"C:\\Fake\\LightSuiteRender\\portable";
+    r.data_dir = L"C:\\Fake\\LightSuiteRender\\data";
+    return r;
+}
 } // namespace platform
 
 #include <cstdint>
@@ -402,6 +444,24 @@ void set_release(int idx, const wchar_t* installed_ver, const wchar_t* latest_ve
     st.release.assets.push_back(asset);
     fakes::state().apps[static_cast<size_t>(idx)].latest_version = latest_ver;
     (void)installed_ver;
+}
+
+void set_suite_release(const wchar_t* latest_ver)
+{
+    auto& w = *g_win;
+    w.suite_release_ = core::ReleaseInfo{};
+    w.suite_release_.tag = std::wstring(L"v") + latest_ver;
+    w.suite_release_.valid = true;
+    core::parse_version(latest_ver, w.suite_release_.version);
+    core::ReleaseAsset asset;
+    asset.name = std::wstring(L"LightSuite-v") + latest_ver + L"-win64-setup.exe";
+    asset.url = std::wstring(L"https://github.com/LightSuite/LightSuite/releases/download/v") + latest_ver +
+                L"/LightSuite-v" + latest_ver + L"-win64-setup.exe";
+    asset.size = 6400000;
+    w.suite_release_.assets.push_back(asset);
+    w.suite_release_ok_ = true;
+    w.suite_release_error_ = false;
+    w.suite_checked_ = true;
 }
 
 void link_begin(int idx)
@@ -466,6 +526,12 @@ void reset_state()
     w.tray_last_dblclick_tick_ = 0;
     w.job_index_ = -1;
     w.job_was_update_ = false;
+    w.suite_release_ = core::ReleaseInfo{};
+    w.suite_release_ok_ = false;
+    w.suite_release_error_ = false;
+    w.suite_checked_ = false;
+    w.suite_release_message_.clear();
+    w.suite_install_error_.clear();
     w.job_queue_.clear();
     w.batch_updating_ = false;
     w.batch_total_ = 0;
@@ -748,10 +814,23 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
     }
 
     if (wcscmp(screen, L"settings") == 0) {
-        if (wcscmp(name, L"normal") != 0)
+        if (wcscmp(name, L"normal") == 0) {
+            w.page_ = MainWindow::Page::Settings;
+            base_mixed();
+            set_suite_release(LIGHTSUITE_VERSION_WIDE);
+        } else if (wcscmp(name, L"update") == 0) {
+            w.page_ = MainWindow::Page::Settings;
+            base_mixed();
+            set_suite_release(L"9.9.9");
+        } else if (wcscmp(name, L"portable") == 0) {
+            w.page_ = MainWindow::Page::Settings;
+            base_mixed();
+            fakes::state().suite_all_users = false;
+            fakes::state().suite_data_ready = false;
+            set_suite_release(LIGHTSUITE_VERSION_WIDE);
+        } else {
             return false;
-        w.page_ = MainWindow::Page::Settings;
-        base_mixed();
+        }
         w.recompute_update_flags();
         w.rebuild_hot();
         return true;
@@ -953,6 +1032,9 @@ bool init_fake_state(int dark, int dpi)
     place_new(&w.shared_status_);
     place_new(&w.shared_outcome_);
     place_new(&w.notice_);
+    place_new(&w.suite_release_);
+    place_new(&w.suite_release_message_);
+    place_new(&w.suite_install_error_);
     place_new(&w.cached_controls_);
     w.theme_ = load_theme(dark ? 2 : 1);
     w.dpi_ = dpi;
@@ -1057,7 +1139,7 @@ const ScreenCase kCases[] = {
     { L"app", L"confirm-apo-discard" }, { L"app", L"apo-unlinked" },
     { L"app", L"confirm-cleaner-boost" }, { L"app", L"cleaner-busy" },
     { L"app", L"music-unlinked" },
-    { L"settings", L"normal" },
+    { L"settings", L"normal" }, { L"settings", L"update" }, { L"settings", L"portable" },
     { L"quick", L"normal" },    { L"quick", L"progress" },   { L"quick", L"empty" },
     { L"splash", L"normal" },
 };
@@ -2027,6 +2109,42 @@ void flow_settings_overrides()
     flow_png(f, L"01_overrides", L"main");
 }
 
+void flow_settings_suite_update()
+{
+    const wchar_t* f = L"settings_suite_update";
+    flow_begin();
+    sync_state();
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav");
+    set_suite_release(L"9.9.9");
+    g_win->rebuild_hot();
+    flow_assert(f, L"update.available_hot", has_hot(MainWindow::Action::SuiteUpdateAction) &&
+                                                g_win->suite_update_available() && g_win->suite_update_ready() &&
+                                                g_win->suite_update_label() == L"Download & Install",
+                L"Settings shows Download & Install for a newer LightSuite release");
+    flow_png(f, L"01_update_available", L"main");
+    click_hot(MainWindow::Action::SuiteUpdateAction, 0, f, L"click_install");
+    flow_assert(f, L"job.started", g_win->job_active_ && g_win->job_type_ == MainWindow::JobType::SelfUpdate &&
+                                       g_win->job_index_ == MainWindow::kAppCount,
+                L"self-update job started");
+    flow_png(f, L"02_update_running", L"main");
+    finish_job();
+    flow_assert(f, L"job.installed", fakes::state().self_update_calls == 1 && g_win->notice_visible_ &&
+                                         !g_win->notice_error_ && g_win->notice_ == L"LightSuite update installed." &&
+                                         g_win->suite_install_error_.empty(),
+                L"self-update finished with success notice");
+    fakes::state().job_ok = false;
+    fakes::state().job_message = L"Elevation was canceled.";
+    click_hot(MainWindow::Action::SuiteUpdateAction, 0, f, L"click_fail");
+    finish_job();
+    flow_assert(f, L"job.error", fakes::state().self_update_calls == 2 && g_win->notice_visible_ &&
+                                     g_win->notice_error_ && g_win->notice_ == L"Elevation was canceled." &&
+                                     g_win->suite_install_error_ == L"Elevation was canceled.",
+                L"self-update failure goes verbatim to strip and Settings error");
+    flow_png(f, L"03_update_error", L"main");
+    fakes::state().job_ok = true;
+    fakes::state().job_message.clear();
+}
+
 // -- Quick panel / tray -------------------------------------------------------
 
 void flow_quick_rows()
@@ -2327,6 +2445,7 @@ void run_flow_suite()
     flow_app_cleaner_replica();
     flow_settings_toggles_modes();
     flow_settings_overrides();
+    flow_settings_suite_update();
     flow_quick_rows();
     flow_quick_actions();
     flow_quick_busy();
