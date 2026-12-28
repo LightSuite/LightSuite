@@ -78,7 +78,7 @@ Counts: 52 rows — probado 37, falla 0, no cubrible 11, pendiente 4.
 | Start-mode background auto-launch (caps scan, once per not-running spell) | `main_window.cpp:667-700` | pendiente | not driven in flows; caps parsing pure-tested (`binary_has_switch` in `TEST_OK 283`) |
 | Real install/download/UAC (checksum verify, runas setup, portable tar) | `src\platform\jobs.cpp`, `http.cpp` | no cubrible | `FLOW_NOT_COVERED real_install_download_uac`; DEV wall refuses jobs/network/launch/shell/Link |
 | DEV sandbox identity + fail-closed + walls (`suite_can_mutate`, no jobs/network/process/Run/LightLink/enumeration) | `src\core\identity.h`, `platform.cpp`, `main_window.cpp` | probado | pure tests `TEST_OK 283` (9 identity + 9 fail-closed checks); flows run tests-only fake platform |
-| CLI flags `--minimized/--tray/--quick/--page=/--page .../--quit/--version/--dev`, second-instance forwarding | `src\main.cpp:68-150` | pendiente | not driven by flows; `--quick` forwarding to a running instance is a known pending plan item (`docs\plan.md`) |
+| CLI flags `--minimized/--tray/--quick/--page=/--page .../--quit/--version/--dev`, second-instance forwarding | `src\main.cpp:68-150` | pendiente | not driven by flows; `--quick` forwarding to a running instance is a known pending plan item (`docs\pending.md`) |
 | Own installer/uninstaller UI (`LightSuite.Setup`: 3 checkboxes, Cancel, Install/Update, Uninstall + remove-data, Finish/Close) + unattended mode | `src\setup\setup.cpp:648-714` | no cubrible | not rendered/driven by harness; HWND + UAC |
 | Own setup QA sandbox (`--unattended --dir ... --no-system --no-shortcuts --no-launch`) | `src\setup\setup.cpp` | pendiente | phase-2 suite (QA skill), not in windowless harness |
 | LightLink vendor library (state/command files, safety tree, null-safety) | `src\core\lightlink.c` | probado | `LIGHTLINK_TEST_OK 24 checks` |
@@ -90,5 +90,5 @@ Counts: 52 rows — probado 37, falla 0, no cubrible 11, pendiente 4.
 - Findings / design decisions NOT changed:
   - `row_update_button` keeps the missing-app `Release` button enabled while busy and the app-page header `Open/Close`/`Open folder` hots stay registered while busy (`main_window.cpp:2164,2352-2357`) — interpreted as non-mutating navigation, not changed.
   - Hero batch stops at the first failed install/update (remaining queue dropped, error notice) rather than continuing the batch — documented behavior via code, flagged for user decision.
-  - `--quick` on a second-instance launch is ignored (already listed in `docs\plan.md`).
+  - `--quick` on a second-instance launch is ignored (already listed in `docs\pending.md`).
 - Not covered (never faked as PASS): message loop/HWND paint dispatch, modal tray menu, single-click panel timer + quick placement/capture, splash window/timer, release check worker, notice auto-dismiss timer, Esc key handling, live DPI/theme change, real install/download/UAC, CLI flags, installer UI.

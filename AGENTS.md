@@ -32,7 +32,8 @@ Read `docs/agents/memory.md` first and update it at task close.
   - Prints `RENDER_OK`/`RENDER_DONE`, `ASSERT ... PASS/FAIL`, `FLOWS_DONE`; supports internal
     `--render-one`/`--flows-one`; no `--qa` flag.
 - `scripts\release-local.ps1` builds/packages `dist\LightSuite-v<ver>-win64.zip`,
-  `-setup.exe` and `.sha256`; run only with explicit permission. CI/release workflows exist
+  `-setup.exe` and `.sha256`; local release/install/relaunch is part of the global delivery
+  rule, full GitHub release/tag/push requires explicit approval. CI/release workflows exist
   (`.github\workflows\ci.yml`, `release.yml` tag `v*` must equal `app_version.h` version).
 
 ## DEV sandbox and safety
