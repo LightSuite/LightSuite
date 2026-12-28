@@ -9,6 +9,9 @@
   <a href="#building"><img src="https://img.shields.io/badge/C%2B%2B-17-00599C?style=for-the-badge&logo=c%2B%2B&logoColor=white" alt="C++17"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/LightSuite/LightSuite?style=for-the-badge&color=blue" alt="MIT License"></a>
 </p>
+<p align="center">
+  <img src="docs/screenshots/demo.gif" alt="LightSuite browsing app pages" width="640">
+</p>
 
 ## What it is
 
@@ -21,6 +24,16 @@ Five independent apps should not mean five installers, five update checks and a 
 ## Inspiration
 
 The apps kept independent on purpose — one small manager over them, never a suite you cannot remove piece by piece.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/main-window.png" alt="LightSuite home" width="340">
+  <img src="docs/screenshots/quick-panel.png" alt="LightSuite tray quick panel" width="300">
+</p>
+<p align="center">
+  <img src="docs/screenshots/suite-collage.png" alt="The Light family: LightAPM, LightAPO, LightMonitor, LightCleaner, LightMusic and LightSuite" width="950">
+</p>
 
 ## Features
 
@@ -37,19 +50,6 @@ Get `LightSuiteSetup.exe` from [Releases](https://github.com/LightSuite/LightSui
 ## Usage
 
 Run `LightSuite.exe` (`--minimized` tray-only, `--quick` opens with the tray panel, `--page=apo|apm|monitor|music|cleaner|settings`). Closing hides to the tray. `Open` surfaces the real app window — same process, never a duplicate.
-
-## Screenshots
-
-<p align="center">
-  <img src="docs/screenshots/demo.gif" alt="LightSuite browsing app pages" width="640">
-</p>
-<p align="center">
-  <img src="docs/screenshots/main-window.png" alt="LightSuite home" width="340">
-  <img src="docs/screenshots/quick-panel.png" alt="LightSuite tray quick panel" width="300">
-</p>
-<p align="center">
-  <img src="docs/screenshots/suite-collage.png" alt="The Light family: LightAPM, LightAPO, LightMonitor, LightCleaner, LightMusic and LightSuite" width="950">
-</p>
 
 ## Compatibility
 
