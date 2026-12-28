@@ -5,7 +5,7 @@ Tiny native Win32 hub for LightAPM, LightAPO, LightMonitor, LightMusic and Light
 Safety/delivery/verification phases and the elevated UI-QA contract live canonically in the workspace/global rules; below is only the condensed repo delta (never soften it). Precedence and language/git rules: global file.
 
 - Phase 2 delivery recipe (parent session only, code changes only): end with the freshly built app running (`build\LightSuite.exe` or `--minimized`) left open for inspection, process/hash verified vs the latest build, test/build output reported; if blocked, report actual output and which build remains. Subagents never deliver; docs/audit tasks end at phase 1.
-- Never commit/push/tag/publish unless explicitly asked. Iterate compile-only (`scripts\build.ps1 -SkipTests`); full gate at delivery/release: `cmd /c scripts\build.bat` -> `TEST_OK`, `LIGHTLINK_TEST_OK`, `BUILD_OK`. Do not run destructive install/uninstall smoke tests against real apps unless the user asks.
+- Never commit/push/tag/publish unless explicitly asked. Iterate compile-only (`scripts\build.ps1 -SkipTests`); full gate at pre-release/release: `cmd /c scripts\build.bat` -> `TEST_OK`, `LIGHTLINK_TEST_OK`, `BUILD_OK`; delivery = build/tests + running copy/hash. Do not run destructive install/uninstall smoke tests against real apps unless the user asks.
 
 ## Commands
 
