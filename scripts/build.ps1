@@ -106,7 +106,7 @@ function Build-Objects([string[]]$sources, [string]$label, [string[]]$extraFlags
     }
     if ($failed) { throw "compile failed: $failed" }
     Write-Host "$label`: $rebuilt recompiled, $($sources.Count) total"
-    return $objects
+    return ,$objects
 }
 
 function Test-NeedsLink([string]$exe, [string[]]$inputs) {

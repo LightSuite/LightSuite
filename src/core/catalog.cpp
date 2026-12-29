@@ -86,6 +86,21 @@ const AppInfo kApps[] = {
         L"--uninstall --unattended",
         L"",
     },
+    {
+        AppId::TaskMgr,
+        L"taskmgr",
+        L"LightTaskMgr",
+        L"TaskMgr",
+        L"LightTaskMgr",
+        L"LightTaskMgr.exe",
+        L"LightTaskMgr",
+        L"System",
+        L"Task manager with LightCleaner tools.",
+        L"Monitors processes and performance, manages startup apps and services, shows users and app history, and includes LightCleaner tools in one native window.",
+        L"--unattended --no-launch",
+        L"--uninstall --unattended",
+        L"",
+    },
 };
 
 wchar_t fold_ascii(wchar_t c) {
@@ -392,7 +407,8 @@ Settings parse_settings(const std::string& text) {
                    parse_app_mode("start_apo", AppId::Apo) ||
                    parse_app_mode("start_monitor", AppId::Monitor) ||
                    parse_app_mode("start_music", AppId::Music) ||
-                   parse_app_mode("start_cleaner", AppId::Cleaner)) {
+                   parse_app_mode("start_cleaner", AppId::Cleaner) ||
+                   parse_app_mode("start_taskmgr", AppId::TaskMgr)) {
             // Per-app override key handled above.
         } else if (key == "silent_background") {
             // Legacy boolean written by earlier builds: 0 = launcher only.

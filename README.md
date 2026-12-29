@@ -15,11 +15,11 @@
 
 ## What it is
 
-One window that installs, updates, uninstalls and monitors LightAPM, LightAPO, LightMonitor, LightMusic and LightCleaner — and mirrors each app's live controls when it is running.
+One window that installs, updates, uninstalls and monitors LightAPM, LightAPO, LightMonitor, LightMusic, LightCleaner and LightTaskMgr — and mirrors each app's live controls or summary when it is running.
 
 ## Why
 
-Five independent apps should not mean five installers, five update checks and a browser tab. The hub verifies downloads and installs silently, the apps stay fully standalone, and nothing is bundled or replaced.
+Six independent apps should not mean six installers, six update checks and a browser tab. The hub verifies downloads and installs silently, the apps stay fully standalone, and nothing is bundled or replaced.
 
 ## Inspiration
 
@@ -39,7 +39,7 @@ The apps kept independent on purpose — one small manager over them, never a su
 
 - **Home dashboard:** installed/update counters, one card per app with `Open`/`Close`/`Install`/`Update`.
 - **Silent, verified installs:** downloads the official GitHub release asset, verifies its `.sha256` sidecar, then installs/updates unattended. Nothing runs on a mismatch.
-- **Live app pages:** status, updates, location and uninstall — plus a replica of each app's own tray panel (EQ/tone, APM stats, brightness/contrast, transport, PC boost) driven over LightLink by the app itself.
+- **Live app pages:** status, updates, location and uninstall — plus a replica of each app's own tray panel (EQ/tone, APM stats, brightness/contrast, transport, PC boost) driven over LightLink by the app itself, and a read-only LightTaskMgr summary (CPU/memory, top process, processes, up time).
 - **Start mode:** `Silent` (tray only), `Minimized` (tray + taskbar) or `Off` (launcher only), global or per-app. Switching applies in place without flashing or restarting apps.
 - **Tray quick panel:** per-app state and primary actions from one click.
 
@@ -49,7 +49,7 @@ Get `LightSuiteSetup.exe` from [Releases](https://github.com/LightSuite/LightSui
 
 ## Usage
 
-Run `LightSuite.exe` (`--minimized` tray-only, `--quick` opens with the tray panel, `--page=apo|apm|monitor|music|cleaner|settings`). Closing hides to the tray. `Open` surfaces the real app window — same process, never a duplicate.
+Run `LightSuite.exe` (`--minimized` tray-only, `--quick` opens with the tray panel, `--page=apo|apm|monitor|music|cleaner|taskmgr|settings`). Closing hides to the tray. `Open` surfaces the real app window — same process, never a duplicate.
 
 ## Compatibility
 

@@ -40,31 +40,39 @@ ReleaseInfo make_release(std::initializer_list<const wchar_t*> names) {
 }
 
 void test_catalog() {
-    CHECK(app_count() == 5);
+    CHECK(app_count() == 6);
 
     CHECK(app_at(0).id == AppId::Apm);
     CHECK(app_at(1).id == AppId::Apo);
     CHECK(app_at(2).id == AppId::Monitor);
     CHECK(app_at(3).id == AppId::Music);
     CHECK(app_at(4).id == AppId::Cleaner);
+    CHECK(app_at(5).id == AppId::TaskMgr);
 
     CHECK(app_info(AppId::Apm).name == std::wstring(L"LightAPM"));
     CHECK(app_info(AppId::Apo).name == std::wstring(L"LightAPO"));
     CHECK(app_info(AppId::Monitor).name == std::wstring(L"LightMonitor"));
     CHECK(app_info(AppId::Music).name == std::wstring(L"LightMusic"));
     CHECK(app_info(AppId::Cleaner).name == std::wstring(L"LightCleaner"));
+    CHECK(app_info(AppId::TaskMgr).name == std::wstring(L"LightTaskMgr"));
 
     CHECK(app_at(0).key == std::wstring(L"apm"));
     CHECK(app_at(1).short_name == std::wstring(L"APO"));
     CHECK(app_at(2).repo == std::wstring(L"LightMonitor"));
     CHECK(app_at(3).exe_name == std::wstring(L"LightMusic.exe"));
     CHECK(app_at(4).uninstall_key == std::wstring(L"LightCleaner"));
+    CHECK(app_at(5).key == std::wstring(L"taskmgr"));
+    CHECK(app_at(5).short_name == std::wstring(L"TaskMgr"));
+    CHECK(app_at(5).repo == std::wstring(L"LightTaskMgr"));
+    CHECK(app_at(5).exe_name == std::wstring(L"LightTaskMgr.exe"));
+    CHECK(app_at(5).uninstall_key == std::wstring(L"LightTaskMgr"));
 
     CHECK(app_at(0).category == std::wstring(L"Performance"));
     CHECK(app_at(1).category == std::wstring(L"Audio"));
     CHECK(app_at(2).category == std::wstring(L"Display"));
     CHECK(app_at(3).category == std::wstring(L"Music"));
     CHECK(app_at(4).category == std::wstring(L"Maintenance"));
+    CHECK(app_at(5).category == std::wstring(L"System"));
 
     CHECK(app_at(0).tagline ==
           std::wstring(L"APM, FPS and hardware overlay for gaming."));
@@ -76,6 +84,8 @@ void test_catalog() {
           std::wstring(L"Local library player with radio and YouTube."));
     CHECK(app_at(4).tagline ==
           std::wstring(L"Cleaner, startup manager and scheduler."));
+    CHECK(app_at(5).tagline ==
+          std::wstring(L"Task manager with LightCleaner tools."));
 
     CHECK(app_at(0).description ==
           std::wstring(L"Tracks your actions per minute with a live overlay, an optional "
@@ -97,6 +107,10 @@ void test_catalog() {
           std::wstring(L"Cleans temporary files, browser leftovers and remnants of "
                        L"uninstalled apps with built-in rules, manages startup entries, "
                        L"schedules deep cleans and helps remove programs."));
+    CHECK(app_at(5).description ==
+          std::wstring(L"Monitors processes and performance, manages startup apps and "
+                       L"services, shows users and app history, and includes "
+                       L"LightCleaner tools in one native window."));
 
     // Suite installs must never let the setup launch the app afterwards:
     // every setup_args carries --no-launch (manual installs keep theirs).
@@ -105,23 +119,61 @@ void test_catalog() {
     CHECK(app_at(2).setup_args == std::wstring(L"--unattended --no-launch"));
     CHECK(app_at(3).setup_args == std::wstring(L"--unattended --no-launch"));
     CHECK(app_at(4).setup_args == std::wstring(L"--unattended --no-launch"));
+    CHECK(app_at(5).setup_args == std::wstring(L"--unattended --no-launch"));
     CHECK(app_at(0).uninstall_args == std::wstring(L"--uninstall --unattended"));
     CHECK(app_at(1).uninstall_args == std::wstring(L"--uninstall --quiet"));
     CHECK(app_at(4).uninstall_args == std::wstring(L"--uninstall --unattended"));
+    CHECK(app_at(5).uninstall_args == std::wstring(L"--uninstall --unattended"));
     CHECK(app_at(2).launch_args == std::wstring(L"--window"));
     CHECK(app_at(0).launch_args == std::wstring(L""));
     CHECK(app_at(1).launch_args == std::wstring(L""));
     CHECK(app_at(3).launch_args == std::wstring(L""));
     CHECK(app_at(4).launch_args == std::wstring(L""));
+    CHECK(app_at(5).launch_args == std::wstring(L""));
 
     CHECK(app_from_key(L"apm") == AppId::Apm);
     CHECK(app_from_key(L"apo") == AppId::Apo);
     CHECK(app_from_key(L"monitor") == AppId::Monitor);
     CHECK(app_from_key(L"music") == AppId::Music);
     CHECK(app_from_key(L"cleaner") == AppId::Cleaner);
+    CHECK(app_from_key(L"taskmgr") == AppId::TaskMgr);
     CHECK(app_from_key(L"unknown") == AppId::Count);
     CHECK(app_from_key(L"") == AppId::Count);
     CHECK(app_from_key(L"LightAPM") == AppId::Count);
+}
+
+void test_taskmgr_release() {
+    // LightTaskMgr v1.1.0 release naming: setup exe + win64 zip + .sha256
+    // sidecars; the hub picks the setup exe and its sidecar by name.
+    const ReleaseInfo release = parse_release_json(R"json(
+    {
+      "tag_name": "v1.1.0",
+      "assets": [
+        {"name": "LightTaskMgr-v1.1.0-win64.zip", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.1.0/LightTaskMgr-v1.1.0-win64.zip", "size": 4100000},
+        {"name": "LightTaskMgr-v1.1.0-win64.zip.sha256", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.1.0/LightTaskMgr-v1.1.0-win64.zip.sha256", "size": 64},
+        {"name": "LightTaskMgr-v1.1.0-win64-setup.exe", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.1.0/LightTaskMgr-v1.1.0-win64-setup.exe", "size": 5200000},
+        {"name": "LightTaskMgr-v1.1.0-win64-setup.exe.sha256", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.1.0/LightTaskMgr-v1.1.0-win64-setup.exe.sha256", "size": 64}
+      ]
+    }
+    )json");
+    CHECK(release.valid);
+    CHECK(version_is(release.version, 1, 1, 0));
+    const ReleaseAsset* picked = pick_install_asset(release);
+    CHECK(picked != nullptr);
+    CHECK(picked != nullptr && picked->name == std::wstring(L"LightTaskMgr-v1.1.0-win64-setup.exe"));
+    const ReleaseAsset* checksum = picked ? find_checksum_asset(release, *picked) : nullptr;
+    CHECK(checksum != nullptr);
+    CHECK(checksum != nullptr && checksum->name == std::wstring(L"LightTaskMgr-v1.1.0-win64-setup.exe.sha256"));
+
+    // Per-app start-mode override uses the LightLink key "taskmgr".
+    Settings s;
+    s.app_start_mode[static_cast<size_t>(AppId::TaskMgr)] = static_cast<int>(StartMode::Silent);
+    const std::string text = serialize_settings(s);
+    CHECK(text.find("start_taskmgr=silent\n") != std::string::npos);
+    const Settings round = parse_settings(text);
+    CHECK(round.app_start_mode[static_cast<size_t>(AppId::TaskMgr)] ==
+          static_cast<int>(StartMode::Silent));
+    CHECK(effective_start_mode(round, AppId::TaskMgr) == StartMode::Silent);
 }
 
 void test_versions() {
@@ -559,6 +611,7 @@ void test_identity() {
 
 int main() {
     test_catalog();
+    test_taskmgr_release();
     test_versions();
     test_releases();
     test_assets();

@@ -62,8 +62,8 @@ constexpr int kSetPrefRowH = 64;
 constexpr int kSetPrefsH = kSetPrefPad * 2 + 3 * kSetPrefRowH; // 220
 constexpr int kSetAppsY = kSetCardY + kSetPrefsH + 16;        // 336
 constexpr int kSetAppsPad = 12;
-constexpr int kSetAppRowH = 38;
-constexpr int kSetAppsH = kSetAppsPad * 2 + 5 * kSetAppRowH;  // 214
+constexpr int kSetAppRowH = 32;
+constexpr int kSetAppsH = kSetAppsPad * 2 + static_cast<int>(core::AppId::Count) * kSetAppRowH; // 216
 constexpr int kSetUpdateY = kSetCardY;                        // 100
 constexpr int kSetUpdateH = 164;
 constexpr int kSetReadyY = kSetUpdateY + kSetUpdateH + 16;    // 280
@@ -73,7 +73,27 @@ constexpr int kSetLinkH = 56;
 constexpr int kSetLinkGap = 12;
 constexpr int kSetAppSegW = 64;
 constexpr int kSetAppSegGap = 5;
-constexpr int kSetAppSegH = 26;
+constexpr int kSetAppSegH = 24;
+
+// Quick panel geometry shared by paint_quick, show_quick_panel and
+// quick_rebuild_hot: one row per catalog app, footer (+ job line) below.
+constexpr int kQuickW = 348;
+constexpr int kQuickTop = 60;
+constexpr int kQuickRowStep = 50;
+constexpr int kQuickRowH = 46;
+constexpr int kQuickFooterH = 34;
+constexpr int kQuickBottomPad = 12;
+constexpr int kQuickJobH = 24;
+constexpr int kQuickFooterGap = 6;
+constexpr int quick_rows_bottom(int count) {
+    return kQuickTop + count * kQuickRowStep - (kQuickRowStep - kQuickRowH);
+}
+constexpr int quick_footer_top(int count, bool has_job) {
+    return quick_rows_bottom(count) + kQuickFooterGap + (has_job ? kQuickJobH : 0);
+}
+constexpr int quick_height(int count, bool has_job) {
+    return quick_footer_top(count, has_job) + kQuickFooterH + kQuickBottomPad;
+}
 
 COLORREF on_color(COLORREF c)
 {
@@ -146,6 +166,23 @@ std::wstring format_db_x100(int db_x100)
             out.pop_back();
     }
     return out + L" dB";
+}
+
+// Milliseconds uptime as "3d 4h", "3h 07m", "12m" or "--".
+std::wstring format_uptime_ms(long long ms)
+{
+    if (ms < 0)
+        return L"--";
+    const long long minutes = ms / 60000;
+    if (minutes < 60)
+        return std::to_wstring(minutes) + L"m";
+    const long long hours = minutes / 60;
+    if (hours < 24) {
+        wchar_t buf[32];
+        swprintf(buf, 32, L"%lldh %02lldm", hours, minutes % 60);
+        return buf;
+    }
+    return std::to_wstring(hours / 24) + L"d " + std::to_wstring(hours % 24) + L"h";
 }
 
 // Temperature in tenths of a degree C (-1 = unavailable): "57°C", "57.5°C", "--".
@@ -1144,6 +1181,18 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
         add_row(cl.top + 204, 34, L"Analyze now", kGlyphSearch, Action::CleanerAnalyze, !busy_now);
         const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
         add_row(cl.top + 246, 38, open_label.c_str(), kGlyphOpen, Action::OpenApp, true);
+        break;
+    }
+    case core::AppId::TaskMgr: {
+        // Read-only replica of LightTaskMgr's LightLink summary: CPU and
+        // memory usage, top process, process count and up time, Open row
+        // last. LightTaskMgr publishes state only (no commands), so no
+        // mutating controls are offered here.
+        cl.h = 244;
+        const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
+        add_btn(x0, cl.top + 194, right - x0, 38, open_label.c_str(), ButtonStyle::Secondary,
+                Action::OpenApp, true, kGlyphOpen);
+        cl.btns.back().is_row = true;
         break;
     }
     default:
@@ -2775,6 +2824,48 @@ void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
             link_has(app, "boost_temp_bytes") ? theme_.text : theme_.text2);
         break;
     }
+    case core::AppId::TaskMgr: {
+        // Read-only LightLink summary card: CPU/memory, top process,
+        // process count and up time. Missing fields degrade to "--".
+        pill(c, x0, top + 12, right, top + 140, 10, inner, theme_.border);
+        const bool has_cpu = link_has(app, "cpu_percent");
+        const bool has_mem = link_has(app, "mem_percent");
+        txt(c, fonts_.small, L"CPU", x0 + 12, top + 24, x0 + 140, top + 38, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title,
+            has_cpu ? std::to_wstring(std::max(0, link_int(app, "cpu_percent", 0))) + L"%" : L"--",
+            x0 + 12, top + 40, x0 + 140, top + 64, DT_LEFT | DT_END_ELLIPSIS,
+            has_cpu ? theme_.text : theme_.text2);
+        txt(c, fonts_.small, L"Memory", x0 + 160, top + 24, right - 12, top + 38, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title,
+            has_mem ? std::to_wstring(std::max(0, link_int(app, "mem_percent", 0))) + L"%" : L"--",
+            x0 + 160, top + 40, right - 12, top + 64, DT_LEFT | DT_END_ELLIPSIS,
+            has_mem ? theme_.text : theme_.text2);
+        c.fill_rect(S(x0 + 12), S(top + 74), S(right - 12), S(top + 75), theme_.border);
+        txt(c, fonts_.small, L"Top process", x0 + 12, top + 82, x0 + 120, top + 96, DT_LEFT, theme_.text2);
+        const std::wstring top_proc = lstr("top_process");
+        const bool has_top = !top_proc.empty();
+        txt(c, fonts_.body, has_top ? top_proc : L"--", x0 + 12, top + 98, right - 76, top + 118,
+            DT_LEFT | DT_END_ELLIPSIS, has_top ? theme_.text : theme_.text2);
+        if (has_top && link_has(app, "top_process_cpu")) {
+            txt(c, fonts_.small_strong,
+                std::to_wstring(std::max(0, link_int(app, "top_process_cpu", 0))) + L"% CPU",
+                right - 76, top + 98, right - 12, top + 118, DT_RIGHT, theme_.text2);
+        }
+        pill(c, x0, top + 148, right, top + 186, 10, inner, theme_.border);
+        std::wstring summary;
+        if (link_has(app, "process_count"))
+            summary = std::to_wstring(std::max(0, link_int(app, "process_count", 0))) + L" processes";
+        if (link_has(app, "uptime_ms")) {
+            if (!summary.empty())
+                summary += L" \u00B7 ";
+            summary += L"up " + format_uptime_ms(link_int64(app, "uptime_ms", -1));
+        }
+        if (summary.empty())
+            summary = L"Waiting for summary\u2026";
+        txt(c, fonts_.body, summary, x0 + 12, top + 154, right - 12, top + 180,
+            DT_LEFT | DT_END_ELLIPSIS, summary == L"Waiting for summary\u2026" ? theme_.text2 : theme_.text);
+        break;
+    }
     default:
         break;
     }
@@ -2862,7 +2953,7 @@ void MainWindow::paint_sidebar(Canvas& c)
 {
     icons_.draw(c, AppIcons::kSuite, S(29), S(20), S(26), true);
 
-    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner" };
+    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner", L"TaskMgr" };
 
     paint_sidebar_item(c, 6, 64, 78, 118, -1, L"Home", 0, page_ == Page::Home,
                        hover_ == Key{ Action::NavHome, 0 });
@@ -2917,7 +3008,7 @@ void MainWindow::paint_home(Canvas& c)
     pill(c, cx, hero_top, cx + cw, hero_top + 116, 14, theme_.card, theme_.border);
     txt(c, fonts_.hero_title, L"Your suite", cx + 20, hero_top + 10, cx + 320, hero_top + 34, DT_LEFT, theme_.text);
     txt(c, fonts_.small, L"Installed", cx + 20, hero_top + 42, cx + 140, hero_top + 56, DT_LEFT, theme_.text2);
-    txt(c, fonts_.metric, std::to_wstring(installed_count()) + L" / 5", cx + 20, hero_top + 55, cx + 160,
+    txt(c, fonts_.metric, std::to_wstring(installed_count()) + L" / " + std::to_wstring(kAppCount), cx + 20, hero_top + 55, cx + 160,
         hero_top + 92, DT_LEFT, theme_.text);
     const int updates = update_count();
     txt(c, fonts_.small, L"Updates", cx + 158, hero_top + 42, cx + 280, hero_top + 56, DT_LEFT, theme_.text2);
@@ -3547,7 +3638,7 @@ void MainWindow::update_tray_tip()
     if (!tray_added_)
         return;
     std::wstring tip = core::suite_identity(platform::suite_dev_mode()).version_label + L" - " +
-                       std::to_wstring(installed_count()) + L"/5 installed";
+                       std::to_wstring(installed_count()) + L"/" + std::to_wstring(kAppCount) + L" installed";
     const int u = update_count();
     if (u > 0)
         tip += L" - " + std::to_wstring(u) + (u == 1 ? L" update" : L" updates");
@@ -3668,11 +3759,9 @@ void MainWindow::show_quick_panel()
     // The tray click only toggles the quick panel: the main window is never
     // opened or hidden here (if it is visible it simply stays behind the
     // topmost panel; if it is hidden in the tray it stays hidden).
-    const int w = 348;
+    const int w = kQuickW;
     const bool has_job = job_active_ || batch_active_;
-    const int rows_bottom = 60 + 5 * 46 + 4 * 4; // 306
-    const int footer_top = rows_bottom + 6 + (has_job ? 24 : 0);
-    const int h_logical = footer_top + 34 + 12; // 358 or 382
+    const int h_logical = quick_height(kAppCount, has_job);
     const int pw = S(w);
     const int ph = S(h_logical);
 
@@ -3721,15 +3810,14 @@ void MainWindow::show_quick_panel()
 void MainWindow::quick_rebuild_hot()
 {
     quick_hots_.clear();
-    const int w = 348;
+    const int w = kQuickW;
     const bool has_job = job_active_ || batch_active_;
-    const int rows_bottom = 306;
-    const int footer_top = rows_bottom + 6 + (has_job ? 24 : 0);
+    const int footer_top = quick_footer_top(kAppCount, has_job);
     if (!busy() && !checking_)
         quick_hots_.push_back(Hot{ RECT{ w - 44, 12, w - 12, 40 }, Action::CheckUpdates, 0 });
     for (int i = 0; i < kAppCount; ++i) {
-        const int y = 60 + i * 50;
-        quick_hots_.push_back(Hot{ RECT{ 10, y, w - 10, y + 46 }, Action::NavApp, i });
+        const int y = kQuickTop + i * kQuickRowStep;
+        quick_hots_.push_back(Hot{ RECT{ 10, y, w - 10, y + kQuickRowH }, Action::NavApp, i });
         if (card_action_enabled(i))
             quick_hots_.push_back(Hot{ RECT{ w - 98, y + 9, w - 22, y + 37 }, Action::CardAction, i });
     }
@@ -3914,7 +4002,7 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
 
     // Logical panel width: w/h are physical client pixels (used only for the
     // canvas/ring), while pill/txt/draw_button take logical coordinates.
-    const int W = 348;
+    const int W = kQuickW;
     // Swap hover/pressed to the quick panel's own input state while reusing
     // the shared button painter.
     const Key saved_hover = hover_;
@@ -3926,7 +4014,7 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
 
     icons_.draw(c, AppIcons::kSuite, S(14), S(12), S(26), true);
     txt(c, fonts_.brand, L"LightSuite", 50, 11, 290, 27, DT_LEFT, theme_.text);
-    std::wstring sub = std::to_wstring(installed_count()) + L" of 5 installed";
+    std::wstring sub = std::to_wstring(installed_count()) + L" of " + std::to_wstring(kAppCount) + L" installed";
     const int upd = update_count();
     if (upd > 0)
         sub += L" \u00B7 " + std::to_wstring(upd) + (upd == 1 ? L" update" : L" updates");
@@ -3944,11 +4032,11 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
     for (int i = 0; i < kAppCount; ++i) {
         const core::AppInfo& info = core::app_at(i);
         const AppState& st = apps_[i];
-        const int y = 60 + i * 50;
+        const int y = kQuickTop + i * kQuickRowStep;
         const bool installed = st.installed.installed;
         const bool row_hover = quick_hover_ == Key{ Action::NavApp, i };
         if (row_hover)
-            pill(c, 10, y, W - 10, y + 46, 10, style_hover_card(theme_), kNoEdge);
+            pill(c, 10, y, W - 10, y + kQuickRowH, 10, style_hover_card(theme_), kNoEdge);
         icons_.draw(c, AppIcons::app_resource(i), S(22), S(y + 10), S(24), installed);
 
         txt(c, fonts_.body_strong, info.name, 56, y + 5, 244, y + 21, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
@@ -3981,15 +4069,17 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
     }
 
     const bool has_job = job_active_ || batch_active_;
+    const int rows_bottom = quick_rows_bottom(kAppCount);
     if (has_job) {
         std::wstring text = job_status_.empty() ? (batch_active_ ? L"Working\u2026" : L"Preparing\u2026") : job_status_;
         if (job_percent_ >= 0)
             text += L"  " + std::to_wstring(job_percent_) + L"%";
-        txt(c, fonts_.small, text, 14, 310, W - 14, 330, DT_LEFT | DT_END_ELLIPSIS, theme_.accent);
+        txt(c, fonts_.small, text, 14, rows_bottom + 4, W - 14, rows_bottom + 24, DT_LEFT | DT_END_ELLIPSIS,
+            theme_.accent);
     }
-    const int footer_top = has_job ? 336 : 312;
-    draw_button(c, 12, footer_top, W - 24, 34, L"Open LightSuite", ButtonStyle::Secondary, Key{ Action::PanelOpenMain, 0 },
-                false);
+    const int footer_top = quick_footer_top(kAppCount, has_job);
+    draw_button(c, 12, footer_top, W - 24, kQuickFooterH, L"Open LightSuite", ButtonStyle::Secondary,
+                Key{ Action::PanelOpenMain, 0 }, false);
 
     hover_ = saved_hover;
     pressed_ = saved_pressed;
@@ -4120,7 +4210,7 @@ void MainWindow::paint_splash(HDC dc, int w, int h, const RECT* dirty)
     txt(c, fonts_.small, L"Starting your apps in the background\u2026", 66, 37, W - 20, 53, DT_LEFT,
         theme_.text2);
 
-    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner" };
+    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner", L"TaskMgr" };
     const int inner = blend_color(theme_.card, theme_.bg, 0.45);
     int total = 0;
     int done = 0;

@@ -47,7 +47,7 @@ struct App {
     std::wstring latest_version;
 };
 struct State {
-    std::array<App, 5> apps{};
+    std::array<App, static_cast<size_t>(core::AppId::Count)> apps{};
     std::vector<std::wstring> link_sent;     // "key:cmd" or "key:cmd:arg"
     std::vector<std::wstring> shell_opened;  // "open:<path>" / "url:<url>"
     int launch_calls = 0;
@@ -512,6 +512,7 @@ void reset_state()
     w.settings_.app_start_mode[2] = 1;  // Minimized
     w.settings_.app_start_mode[3] = 2;  // Off
     w.settings_.app_start_mode[4] = -1; // Auto
+    w.settings_.app_start_mode[5] = -1; // Auto
     w.splash_apps_.fill(false);
     w.startup_wait_.fill(false);
     w.hover_ = MainWindow::Key{};
@@ -561,6 +562,7 @@ void base_mixed()
     set_release(2, L"0.9.0", L"0.9.0", 3100000);
     set_release(3, L"", L"1.7.3", 5600000);
     set_release(4, L"", L"0.4.0", 2900000);
+    set_release(5, L"", L"1.1.0", 3800000);
 }
 
 bool apply_case(const wchar_t* screen, const wchar_t* name)
@@ -574,7 +576,7 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
         } else if (wcscmp(name, L"empty") == 0) {
             // Nothing installed, no release data: hero offers "Retry check".
         } else if (wcscmp(name, L"updates") == 0) {
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < static_cast<int>(core::AppId::Count); ++i) {
                 set_installed(i, L"1.0.0", i == 0, i == 0);
                 set_release(i, L"1.0.0", i < 2 ? L"1.1.0" : L"1.0.0", 5000000);
             }
@@ -690,6 +692,23 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
             link_str(4, "status", "Ready");
             link_int(4, "boost_mem_pct", 87);
             link_int(4, "boost_temp_bytes", 4294967296LL);
+        } else if (wcscmp(name, L"taskmgr-linked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 5;
+            set_installed(5, L"1.0.3", true, false);
+            set_release(5, L"1.0.3", L"1.1.0", 3800000);
+            link_begin(5);
+            link_int(5, "cpu_percent", 37);
+            link_int(5, "mem_percent", 62);
+            link_str(5, "top_process", "LightTaskMgr.exe");
+            link_int(5, "top_process_cpu", 14);
+            link_int(5, "uptime_ms", 11220000LL);
+            link_int(5, "process_count", 214);
+        } else if (wcscmp(name, L"taskmgr-unlinked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 5;
+            set_installed(5, L"1.0.3", true, false);
+            set_release(5, L"1.0.3", L"1.1.0", 3800000);
         } else if (wcscmp(name, L"notinstalled") == 0) {
             w.page_ = MainWindow::Page::App;
             w.page_app_ = 2;
@@ -857,8 +876,8 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
     if (wcscmp(screen, L"splash") == 0) {
         if (wcscmp(name, L"normal") != 0)
             return false;
-        w.splash_apps_ = { true, true, true, false, false };
-        w.startup_wait_ = { false, true, false, false, false };
+        w.splash_apps_ = { true, true, true, false, false, false };
+        w.startup_wait_ = { false, true, false, false, false, false };
         return true;
     }
 
@@ -880,7 +899,7 @@ int screen_h(const wchar_t* screen)
 {
     if (wcscmp(screen, L"quick") == 0) {
         const bool has_job = g_win->job_active_ || g_win->batch_active_;
-        return g_win->S(has_job ? 382 : 358);
+        return g_win->S(quick_height(core::app_count(), has_job));
     }
     if (wcscmp(screen, L"splash") == 0)
         return g_win->S(156);
@@ -1132,7 +1151,8 @@ const ScreenCase kCases[] = {
     { L"home", L"progress-indeterminate" },                  { L"home", L"error" },
     { L"home", L"long" },
     { L"app", L"apm-linked" },  { L"app", L"apo-linked" },   { L"app", L"monitor-linked" },
-    { L"app", L"music-linked" }, { L"app", L"cleaner-linked" }, { L"app", L"notinstalled" },
+    { L"app", L"music-linked" }, { L"app", L"cleaner-linked" },
+    { L"app", L"taskmgr-linked" }, { L"app", L"taskmgr-unlinked" }, { L"app", L"notinstalled" },
     { L"app", L"confirm-uninstall" }, { L"app", L"confirm-reset" }, { L"app", L"error" },
     { L"app", L"long" },
     { L"app", L"confirm-apm-reset" }, { L"app", L"apm-install-pill" },
@@ -1439,8 +1459,9 @@ void flow_home_nav()
     sync_state();
     flow_assert(f, L"start.home", g_win->page_ == MainWindow::Page::Home, L"starts on Home");
     flow_assert(f, L"sidebar.hots", has_hot(MainWindow::Action::NavHome) && has_hot(MainWindow::Action::NavSettings) &&
-                                       has_hot(MainWindow::Action::NavApp, 0) && has_hot(MainWindow::Action::NavApp, 4),
-                L"sidebar Home + 5 app icons + Settings");
+                                       has_hot(MainWindow::Action::NavApp, 0) && has_hot(MainWindow::Action::NavApp, 4) &&
+                                       has_hot(MainWindow::Action::NavApp, 5),
+                L"sidebar Home + 6 app icons + Settings");
     flow_png(f, L"01_home", L"main");
     click_hot(MainWindow::Action::CardOpen, 1, f, L"card_open_apo");
     flow_assert(f, L"card.opens_app", g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 1,
@@ -1467,6 +1488,7 @@ void flow_home_card_actions()
     fake_uninstalled(2);                      // Install (release below)
     fake_install(3, L"1.0.0", false, false);  // Update
     fake_uninstalled(4);                      // no release -> disabled
+    fake_uninstalled(5);                      // no release -> disabled
     sync_state();
     set_release(0, L"1.0.0", L"1.0.0", 1000);
     set_release(1, L"1.0.0", L"1.0.0", 1000);
@@ -1477,7 +1499,8 @@ void flow_home_card_actions()
     flow_assert(f, L"cards.enabled", has_hot(MainWindow::Action::CardAction, 0) && has_hot(MainWindow::Action::CardAction, 1) &&
                                          has_hot(MainWindow::Action::CardAction, 2) && has_hot(MainWindow::Action::CardAction, 3),
                 L"Close/Open/Install/Update cards expose action");
-    flow_assert(f, L"cards.disabled_no_release", !has_hot(MainWindow::Action::CardAction, 4),
+    flow_assert(f, L"cards.disabled_no_release", !has_hot(MainWindow::Action::CardAction, 4) &&
+                                                  !has_hot(MainWindow::Action::CardAction, 5),
                 L"missing release disables card action");
     click_hot(MainWindow::Action::CardAction, 0, f, L"card_close");
     flow_assert(f, L"card.close_called", fakes::state().close_calls == 1 && !fakes::state().apps[0].window_visible,
@@ -1509,10 +1532,10 @@ void flow_home_hero_update_all()
 {
     const wchar_t* f = L"home_hero_update_all";
     flow_begin();
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
         fake_install(i, L"1.0.0", false, false);
     sync_state();
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
         set_release(i, L"1.0.0", i < 2 ? L"1.1.0" : L"1.0.0", 1000);
     g_win->recompute_update_flags();
     g_win->rebuild_hot();
@@ -1542,10 +1565,10 @@ void flow_home_hero_install_missing()
 {
     const wchar_t* f = L"home_hero_install_missing";
     flow_begin();
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
         fake_uninstalled(i);
     sync_state();
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
         set_release(i, L"", L"1.0.0", 1000);
     g_win->recompute_update_flags();
     g_win->rebuild_hot();
@@ -1554,14 +1577,15 @@ void flow_home_hero_install_missing()
                 L"primary = Install missing");
     flow_png(f, L"01_before", L"main");
     click_hot(MainWindow::Action::HeroPrimary, 0, f, L"hero_click");
-    flow_assert(f, L"batch.started", g_win->batch_active_ && g_win->batch_total_ == 5, L"batch of 5 installs");
-    for (int n = 0; n < 5; ++n)
+    flow_assert(f, L"batch.started", g_win->batch_active_ && g_win->batch_total_ == MainWindow::kAppCount,
+                L"batch of 6 installs");
+    for (int n = 0; n < MainWindow::kAppCount; ++n)
         finish_job();
     flow_assert(f, L"batch.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
-                                        g_win->notice_ == L"5 apps installed.",
-                L"notice: 5 apps installed.");
-    flow_assert(f, L"batch.installed_all", g_win->installed_count() == 5 && !g_win->busy(),
-                L"all 5 installed, batch finished");
+                                        g_win->notice_ == L"6 apps installed.",
+                L"notice: 6 apps installed.");
+    flow_assert(f, L"batch.installed_all", g_win->installed_count() == MainWindow::kAppCount && !g_win->busy(),
+                L"all 6 installed, batch finished");
     flow_png(f, L"02_after", L"main");
 }
 
@@ -1569,7 +1593,7 @@ void flow_home_hero_retry_and_checking()
 {
     const wchar_t* f = L"home_hero_retry_check";
     flow_begin();
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
         fake_uninstalled(i);
     sync_state();
     bool enabled = false, is_check = false;
@@ -1585,10 +1609,10 @@ void flow_home_hero_retry_and_checking()
 
     const wchar_t* f2 = L"home_checking";
     flow_begin();
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
         fake_install(i, L"1.0.0", false, false);
     sync_state();
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
         set_release(i, L"1.0.0", L"1.0.0", 1000);
     g_win->recompute_update_flags();
     g_win->checking_ = true;
@@ -2033,6 +2057,41 @@ void flow_app_cleaner_replica()
     flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1, L"Open LightCleaner launches");
 }
 
+void flow_app_taskmgr_replica()
+{
+    const wchar_t* f = L"app_taskmgr_replica";
+    flow_begin();
+    fake_install(5, L"1.0.3", true, false);
+    sync_state();
+    set_release(5, L"1.0.3", L"1.1.0", 3800000);
+    link_begin(5);
+    link_int(5, "cpu_percent", 37);
+    link_int(5, "mem_percent", 62);
+    link_str(5, "top_process", "LightTaskMgr.exe");
+    link_int(5, "top_process_cpu", 14);
+    link_int(5, "uptime_ms", 11220000LL);
+    link_int(5, "process_count", 214);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 5, f, L"nav");
+    flow_assert(f, L"replica.hots", has_hot(MainWindow::Action::OpenApp, 5) &&
+                                         has_hot(MainWindow::Action::UpdateApp, 5),
+                L"TaskMgr read-only replica + Update row registered");
+    flow_assert(f, L"replica.read_only", fakes::state().link_sent.empty(),
+                L"TaskMgr panel sends no LightLink commands");
+    flow_png(f, L"01_linked_update", L"main");
+    click_hot(MainWindow::Action::UpdateApp, 5, f, L"update");
+    finish_job();
+    flow_assert(f, L"update.version", g_win->apps_[5].installed.version == L"1.1.0" &&
+                                          !g_win->apps_[5].update_available &&
+                                          g_win->notice_ == L"1 app updated.",
+                L"TaskMgr update finished + version refreshed");
+    const int before = fakes::state().launch_calls;
+    click_hot(MainWindow::Action::OpenApp, 5, f, L"open_row");
+    flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1,
+                L"Open LightTaskMgr launches");
+}
+
 // -- Settings -----------------------------------------------------------------
 
 void flow_settings_toggles_modes()
@@ -2157,8 +2216,9 @@ void flow_quick_rows()
     flow_assert(f, L"hots.header_rows_footer", has_quick(MainWindow::Action::CheckUpdates) &&
                                                    has_quick(MainWindow::Action::NavApp, 0) &&
                                                    has_quick(MainWindow::Action::NavApp, 4) &&
+                                                   has_quick(MainWindow::Action::NavApp, 5) &&
                                                    has_quick(MainWindow::Action::PanelOpenMain),
-                L"refresh + 5 rows + footer registered");
+                L"refresh + 6 rows + footer registered");
     flow_assert(f, L"hots.actions", has_quick(MainWindow::Action::CardAction, 0) &&
                                        has_quick(MainWindow::Action::CardAction, 4),
                 L"trailing actions registered");
@@ -2291,7 +2351,7 @@ void flow_edges()
 {
     const wchar_t* f = L"edges";
     flow_begin();
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
         fake_uninstalled(i);
     sync_state();
     g_win->notice_ = L"Could not check for updates. Check your connection and try again.";
@@ -2443,6 +2503,7 @@ void run_flow_suite()
     flow_app_monitor_replica();
     flow_app_music_replica();
     flow_app_cleaner_replica();
+    flow_app_taskmgr_replica();
     flow_settings_toggles_modes();
     flow_settings_overrides();
     flow_settings_suite_update();
