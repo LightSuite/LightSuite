@@ -215,7 +215,11 @@ private:
     void reload_theme_fonts();
     void show_main(int page_code);
     void quit_app();
-    void poll_links();
+    // force=true refreshes runtime + all LightLink states immediately (direct
+    // calls, tests, startup); timer ticks pass false to reuse the cached
+    // runtime snapshot and poll background app state files at a slower cadence.
+    void poll_links(bool force = true);
+    void set_poll_interval(UINT interval_ms);
     void send_link_command(int app, const char* cmd);
     void send_link_command_int(int app, const char* cmd, int value);
     std::wstring link_str(int app, const char* key) const;
@@ -447,4 +451,15 @@ private:
     bool in_size_move_ = false;
     CtrlLayout cached_controls_;
     int cached_controls_app_ = -1;
+
+    // Idle polling: reuse one process/window snapshot across fast ticks,
+    // read background LightLink state files less often, and back off while
+    // hidden in the tray with no changes.
+    std::vector<platform::AppRuntimeState> runtime_cache_;
+    DWORD runtime_refresh_tick_ = 0;
+    bool runtime_cache_valid_ = false;
+    std::array<DWORD, kAppCount> link_next_read_tick_{};
+    std::array<bool, kAppCount> link_force_read_{};
+    int hidden_idle_ticks_ = 0;
+    UINT poll_timer_ms_ = 0;
 };

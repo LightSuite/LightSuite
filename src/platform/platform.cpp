@@ -774,15 +774,15 @@ struct WindowSearch {
 BOOL CALLBACK collect_app_windows(HWND hwnd, LPARAM lp)
 {
     auto* search = reinterpret_cast<WindowSearch*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (std::find(search->pids.begin(), search->pids.end(), pid) == search->pids.end())
+        return TRUE;
     const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (ex_style & WS_EX_TOOLWINDOW)
         return TRUE; // overlays, tray flyouts and other helper windows
     if (GetWindow(hwnd, GW_OWNER) != nullptr)
         return TRUE; // owned dialogs belong to the main window
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (std::find(search->pids.begin(), search->pids.end(), pid) == search->pids.end())
-        return TRUE;
     wchar_t title[256] = {};
     const int len = GetWindowTextW(hwnd, title, 255);
     if (len <= 0)
@@ -835,11 +835,6 @@ struct AppWindowsSearch {
 BOOL CALLBACK collect_app_windows_batch(HWND hwnd, LPARAM lp)
 {
     auto* search = reinterpret_cast<AppWindowsSearch*>(lp);
-    const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (ex_style & WS_EX_TOOLWINDOW)
-        return TRUE;
-    if (GetWindow(hwnd, GW_OWNER) != nullptr)
-        return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     int app_index = -1;
@@ -851,6 +846,11 @@ BOOL CALLBACK collect_app_windows_batch(HWND hwnd, LPARAM lp)
         }
     }
     if (app_index < 0)
+        return TRUE;
+    const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex_style & WS_EX_TOOLWINDOW)
+        return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr)
         return TRUE;
     wchar_t title[256] = {};
     const int len = GetWindowTextW(hwnd, title, 255);

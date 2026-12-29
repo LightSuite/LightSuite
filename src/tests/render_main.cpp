@@ -60,6 +60,8 @@ struct State {
     bool autostart_value = false;
     int save_settings_calls = 0;
     core::Settings saved_settings{};
+    int runtime_calls = 0;
+    int link_reads = 0;
     bool launch_ok = true;
     bool close_ok = true;
     bool autostart_ok = true;
@@ -179,6 +181,7 @@ bool g_fake_fresh_link = false; // fake fresh LightLink state files (taskmgr + e
 
 int fake_lightlink_read_state(const char* key, LightLinkState* out)
 {
+    ++fakes::state().link_reads;
     // Windowless harness: never read the user's real LightLink mailbox/state
     // files. Opt-in fake fresh state for the stale-state and Explorer flows.
     if (g_fake_fresh_link && key && out) {
@@ -243,6 +246,7 @@ InstalledInfo fake_detect_installed(const core::AppInfo& app)
 }
 std::vector<AppRuntimeState> fake_apps_runtime_states()
 {
+    ++fakes::state().runtime_calls;
     std::vector<AppRuntimeState> out(static_cast<size_t>(core::app_count()));
     for (int i = 0; i < core::app_count(); ++i) {
         out[static_cast<size_t>(i)].running = fakes::state().apps[static_cast<size_t>(i)].running;
@@ -573,6 +577,13 @@ void reset_state()
     w.minimize_phase_.fill(0);
     w.pressed_ = MainWindow::Key{};
     w.in_size_move_ = false;
+    w.runtime_cache_.clear();
+    w.runtime_cache_valid_ = false;
+    w.runtime_refresh_tick_ = 0;
+    w.link_next_read_tick_.fill(0);
+    w.link_force_read_.fill(false);
+    w.hidden_idle_ticks_ = 0;
+    w.poll_timer_ms_ = 0;
 }
 
 void fake_install(int idx, const wchar_t* version, bool running, bool window_visible, int caps = 2);
@@ -2162,6 +2173,47 @@ void flow_stale_link_closed_app()
                 L"no LightLink commands sent to the dead app");
 }
 
+void flow_link_timer_throttle()
+{
+    const wchar_t* f = L"link_timer_throttle";
+    flow_begin();
+    fake_install(5, L"1.2.0", true, false);
+    fake_install(6, L"0.1.8", true, false);
+    sync_state();
+    g_win->settings_.start_mode = core::StartMode::Off;
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
+        g_win->settings_.app_start_mode[static_cast<size_t>(i)] = 2; // Off
+    g_fake_fresh_link = true;
+    // Direct/forced poll refreshes one runtime snapshot and both running states.
+    g_win->poll_links(true);
+    const int rt1 = fakes::state().runtime_calls;
+    const int reads1 = fakes::state().link_reads;
+    flow_assert(f, L"forced.both_linked",
+                rt1 == 1 && reads1 == 2 && g_win->apps_[5].link.linked && g_win->apps_[6].link.linked,
+                L"forced poll refreshes runtime + all running states");
+    // Timer tick keeps the cached runtime snapshot and the cached link states.
+    g_win->runtime_refresh_tick_ = GetTickCount();
+    g_win->poll_links(false);
+    flow_assert(f, L"timer.cached",
+                fakes::state().runtime_calls == rt1 && fakes::state().link_reads == reads1 &&
+                    g_win->apps_[5].link.linked && g_win->apps_[6].link.linked,
+                L"timer tick reuses runtime snapshot and unread link states");
+    // A forced app read (command / page switch) refreshes just that app.
+    g_win->link_force_read_[5] = true;
+    g_win->poll_links(false);
+    flow_assert(f, L"timer.one_force_read", fakes::state().link_reads == reads1 + 1 &&
+                fakes::state().runtime_calls == rt1,
+                L"forced app read refreshes only that app without runtime enumeration");
+    // Stale runtime/schedule refresh again when their intervals expire.
+    g_win->runtime_refresh_tick_ = GetTickCount() - 5000;
+    g_win->link_next_read_tick_[6] = GetTickCount() - 1;
+    g_win->poll_links(false);
+    flow_assert(f, L"timer.due_refresh",
+                fakes::state().runtime_calls == rt1 + 1 && fakes::state().link_reads == reads1 + 2,
+                L"expired runtime/link intervals refresh again");
+    g_fake_fresh_link = false;
+}
+
 void flow_app_taskmgr_replica()
 {
     const wchar_t* f = L"app_taskmgr_replica";
@@ -2726,6 +2778,7 @@ void run_flow_suite()
     flow_app_music_replica();
     flow_app_cleaner_replica();
     flow_stale_link_closed_app();
+    flow_link_timer_throttle();
     flow_app_taskmgr_replica();
     flow_app_explorer_replica();
     flow_app_compressor_lifecycle();

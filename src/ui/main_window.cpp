@@ -622,7 +622,7 @@ bool MainWindow::create(bool start_minimized)
             ShowWindow(hwnd_, SW_SHOWNORMAL);
             force_foreground(hwnd_);
             // poll_links above ran while hidden and armed the 1500 ms cadence.
-            SetTimer(hwnd_, 4, 250, nullptr);
+            set_poll_interval(250);
             UpdateWindow(hwnd_);
         }
     }
@@ -667,7 +667,11 @@ void MainWindow::show_main(int page_code)
         ShowWindow(hwnd_, SW_SHOW);
     force_foreground(hwnd_);
     // Visible again: back to the full poll cadence right away.
-    SetTimer(hwnd_, 4, 250, nullptr);
+    hidden_idle_ticks_ = 0;
+    runtime_cache_valid_ = false;
+    if (page_ == Page::App && page_app_ >= 0 && page_app_ < kAppCount)
+        link_force_read_[static_cast<size_t>(page_app_)] = true;
+    set_poll_interval(250);
     refresh_installed();
     rebuild_hot();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -836,41 +840,82 @@ void MainWindow::clear_notice()
 
 // ------------------------------------------------------------- LightLink ----
 
-void MainWindow::poll_links()
+void MainWindow::set_poll_interval(UINT interval_ms)
+{
+    if (!hwnd_)
+        return;
+    if (poll_timer_ms_ == interval_ms)
+        return;
+    SetTimer(hwnd_, 4, interval_ms, nullptr);
+    poll_timer_ms_ = interval_ms;
+}
+
+void MainWindow::poll_links(bool force)
 {
     bool changed = false;
+    bool wake_changed = false;
     int changed_mask = 0;
     const long long now = lightlink_now_ms();
+    const DWORD tick = GetTickCount();
+    const bool on_screen = (hwnd_ && IsWindowVisible(hwnd_)) || quick_visible_;
     // One process/window snapshot for the whole tick (was one Toolhelp
     // snapshot per app for running plus another per app for its window).
-    const std::vector<platform::AppRuntimeState> runtime = platform::apps_runtime_states();
+    // Timer ticks reuse it for a second: enumeration is the dominant idle
+    // cost, while LightLink payloads still refresh at full command rate.
+    const DWORD runtime_interval = on_screen ? 1000u : 2000u;
+    if (force || !runtime_cache_valid_ ||
+        static_cast<DWORD>(tick - runtime_refresh_tick_) >= runtime_interval) {
+        runtime_cache_ = platform::apps_runtime_states();
+        runtime_refresh_tick_ = tick;
+        runtime_cache_valid_ = true;
+    }
+    const std::vector<platform::AppRuntimeState>& runtime = runtime_cache_;
     for (int i = 0; i < kAppCount; ++i) {
         const bool snap_running = i < static_cast<int>(runtime.size()) &&
                                   runtime[static_cast<size_t>(i)].running;
-        LightLinkState st;
-        bool ok = !platform::suite_dev_mode() && lightlink_read_state(app_key_utf8(i).c_str(), &st);
-        if (ok) {
-            const long long updated = lightlink_get_int(&st, "updated", 0);
-            if (updated <= 0 || now - updated > 4000 || now < updated - 5000)
-                ok = false;
-            // A state file left behind by an app that just exited stays
-            // "recent" for a few seconds; only trust it while the process is
-            // actually alive, otherwise the replica/quick-panel would show a
-            // dead app as Running and commands would go to a dead mailbox.
-            if (ok && !snap_running)
-                ok = false;
-        }
         AppState& a = apps_[i];
+        bool ok = false;
+        bool did_read = false;
+        LightLinkState st;
+        if (!platform::suite_dev_mode() && snap_running) {
+            const bool active_app = page_ == Page::App && page_app_ == i;
+            bool read = force || link_force_read_[static_cast<size_t>(i)];
+            if (!read && on_screen && active_app)
+                read = true;
+            if (!read && tick >= link_next_read_tick_[static_cast<size_t>(i)])
+                read = true;
+            if (read) {
+                did_read = true;
+                link_force_read_[static_cast<size_t>(i)] = false;
+                // The visible app page needs live slider/button echoes every
+                // tick. Background apps' payloads are not visible anywhere
+                // (Home/quick show only runtime/version; opening a page forces
+                // a read), so sweep their files rarely to avoid heartbeat I/O.
+                const DWORD interval = (on_screen && active_app) ? 0u : 15000u;
+                link_next_read_tick_[static_cast<size_t>(i)] = tick + interval;
+                ok = lightlink_read_state(app_key_utf8(i).c_str(), &st) != 0;
+                if (ok) {
+                    const long long updated = lightlink_get_int(&st, "updated", 0);
+                    if (updated <= 0 || now - updated > 4000 || now < updated - 5000)
+                        ok = false;
+                }
+            } else {
+                ok = a.link.linked;
+            }
+        } else {
+            link_next_read_tick_[static_cast<size_t>(i)] = 0;
+        }
         if (ok != a.link.linked) {
             changed = true;
+            wake_changed = true;
             changed_mask |= (1 << i);
         }
         if (ok) {
-            if (!same_link_state(st, a.link.state)) {
+            if (did_read && !same_link_state(st, a.link.state)) {
                 a.link.state = st;
                 changed = true;
                 changed_mask |= (1 << i);
-            } else {
+            } else if (did_read) {
                 // Payload unchanged ("updated" is ignored by the compare):
                 // still refresh the stored timestamp so the cached state
                 // keeps carrying the publisher's freshness.
@@ -897,6 +942,7 @@ void MainWindow::poll_links()
         if (running != a.installed.running) {
             a.installed.running = running;
             changed = true;
+            wake_changed = true;
             changed_mask |= (1 << i);
         }
         const bool snap_window_visible = i < static_cast<int>(runtime.size()) &&
@@ -905,6 +951,7 @@ void MainWindow::poll_links()
         if (window_visible != a.window_visible) {
             a.window_visible = window_visible;
             changed = true;
+            wake_changed = true;
             changed_mask |= (1 << i);
         }
         if (!running || window_visible)
@@ -972,9 +1019,18 @@ void MainWindow::poll_links()
         changed_mask |= (1 << cln_idx);
     }
     // Poll at full rate only while something is on screen; hidden in the
-    // tray (no main window, no quick panel) the slower cadence is enough.
-    if (hwnd_)
-        SetTimer(hwnd_, 4, (!IsWindowVisible(hwnd_) && !quick_visible_) ? 1500 : 250, nullptr);
+    // tray (no main window, no quick panel) back off after a few unchanged
+    // ticks, and wake right back up on any lifecycle change or UI open.
+    if (on_screen || wake_changed || force)
+        hidden_idle_ticks_ = 0;
+    else if (hidden_idle_ticks_ < 1000)
+        ++hidden_idle_ticks_;
+    UINT poll_ms = 250;
+    if (!on_screen) {
+        const bool idle_slow = hidden_idle_ticks_ >= 4 && !busy() && !checking_;
+        poll_ms = idle_slow ? 3000u : 1500u;
+    }
+    set_poll_interval(poll_ms);
     if (!changed)
         return;
     // Repaint only when a changed app is actually on screen: Home shows all
@@ -997,6 +1053,8 @@ void MainWindow::send_link_command(int app, const char* cmd)
     if (platform::suite_dev_mode()) return;
     if (app < 0 || app >= kAppCount)
         return;
+    link_force_read_[static_cast<size_t>(app)] = true;
+    link_next_read_tick_[static_cast<size_t>(app)] = 0;
     if (!lightlink_send_command(app_key_utf8(app).c_str(), cmd, nullptr))
         set_notice(L"Could not reach the app. Open the app and try again.", true);
 }
@@ -2072,6 +2130,8 @@ void MainWindow::activate(const Hot& hot)
         if (hot.arg >= 0 && hot.arg < kAppCount) {
             page_ = Page::App;
             page_app_ = hot.arg;
+            link_force_read_[static_cast<size_t>(hot.arg)] = true;
+            link_next_read_tick_[static_cast<size_t>(hot.arg)] = 0;
             confirm_uninstall_ = false;
             confirm_mon_reset_ = false;
             confirm_apm_reset_ = false;
@@ -3993,10 +4053,11 @@ void MainWindow::show_quick_panel()
         SetWindowRgn(quick_hwnd_, rgn, TRUE);
     quick_rebuild_hot();
     quick_visible_ = true;
+    hidden_idle_ticks_ = 0;
+    runtime_cache_valid_ = false;
     // Quick panel on screen: poll at full rate even if the main window is
     // hidden in the tray (timer 4 belongs to the main window).
-    if (hwnd_)
-        SetTimer(hwnd_, 4, 250, nullptr);
+    set_poll_interval(250);
     quick_hover_ = Key{};
     quick_pressed_ = Key{};
     quick_tracking_ = false;
@@ -4391,7 +4452,7 @@ void MainWindow::finish_startup_splash()
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         force_foreground(hwnd_);
         // Splash ticks armed timer 4 at 1500 ms while hidden; restore 250 ms.
-        SetTimer(hwnd_, 4, 250, nullptr);
+        set_poll_interval(250);
         rebuild_hot();
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateWindow(hwnd_);
@@ -4496,7 +4557,7 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE:
         add_tray_icon();
-        SetTimer(hwnd_, 4, 250, nullptr);
+        set_poll_interval(250);
         return 0;
     case WM_ENTERSIZEMOVE:
         in_size_move_ = true;
@@ -4667,9 +4728,9 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         if (wp == 4) {
             // Polling enumerates processes/windows on the UI thread: never
             // while the user drags the window. poll_links picks the cadence
-            // (250 ms on screen, 1500 ms hidden in the tray).
+            // (250 ms on screen; hidden backs off 1500 -> 3000 ms idle).
             if (!in_size_move_)
-                poll_links();
+                poll_links(false);
             return 0;
         }
         if (wp == 5) {
@@ -4718,6 +4779,7 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(hwnd_, 1);
         KillTimer(hwnd_, 2);
         KillTimer(hwnd_, 4);
+        poll_timer_ms_ = 0;
         KillTimer(hwnd_, 5);
         clear_slider_state();
         if (splash_hwnd_ && IsWindow(splash_hwnd_)) {
