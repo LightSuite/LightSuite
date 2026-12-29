@@ -2788,7 +2788,7 @@ void MainWindow::paint_slider(Canvas& c, const CtrlSlider& s)
     const bool active = drag_slider_ == s.id || hover_ == Key{ Action::Slider, s.id };
     const int radius = active ? 8 : 7;
     c.fill_circle(S(tx), S(cy), S(radius), fill);
-    c.fill_circle(S(tx), S(cy), S(3), RGB(255, 255, 255));
+    c.fill_circle(S(tx), S(cy), S(3), kOnSolid);
     if (active)
         c.ring(S(tx - radius - 3), S(cy - radius - 3), S(tx + radius + 3), S(cy + radius + 3), radius + 3, std::max(1, S(1)),
                blend_color(theme_.accent, theme_.card, 0.55), theme_.card);
@@ -3070,8 +3070,7 @@ void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
             pill(c, b.r.left, b.r.top, b.r.right, b.r.bottom, 12, track,
                  b.switch_on && b.enabled ? kNoEdge : theme_.border);
             const int cy = (b.r.top + b.r.bottom) / 2;
-            c.fill_circle(S(b.switch_on ? b.r.right - 12 : b.r.left + 12), S(cy), S(8),
-                          RGB(255, 255, 255));
+            c.fill_circle(S(b.switch_on ? b.r.right - 12 : b.r.left + 12), S(cy), S(8), kOnSolid);
             continue;
         }
         if (b.is_row) {
@@ -3508,7 +3507,7 @@ void MainWindow::paint_settings(Canvas& c)
     auto draw_switch = [&](int x, int y, bool on) {
         const COLORREF track = on ? theme_.accent : blend_color(theme_.control, theme_.text2, 0.55);
         pill(c, x, y, x + 42, y + 24, 12, track, on ? kNoEdge : theme_.border);
-        c.fill_circle(S(x + (on ? 30 : 12)), S(y + 12), S(8), RGB(255, 255, 255));
+        c.fill_circle(S(x + (on ? 30 : 12)), S(y + 12), S(8), kOnSolid);
     };
 
     txt(c, fonts_.label, L"PREFERENCES", left_x + 4, 76, left_x + left_w - 4, 90, DT_LEFT, theme_.text2);
@@ -4430,7 +4429,7 @@ void MainWindow::paint_splash(HDC dc, int w, int h, const RECT* dirty)
         txt(c, fonts_.small, kShort[i], cx, 114, cx + cell_w, 130, DT_CENTER, ready ? theme_.text : theme_.text2);
         if (ready) {
             c.fill_circle(S(tx + 34), S(76), S(7), theme_.good);
-            txt(c, fonts_.icons_small, kGlyphCheck, tx + 27, 68, tx + 43, 84, DT_CENTER, RGB(255, 255, 255));
+            txt(c, fonts_.icons_small, kGlyphCheck, tx + 27, 68, tx + 43, 84, DT_CENTER, kOnSolid);
         }
         cx += cell_w;
     }

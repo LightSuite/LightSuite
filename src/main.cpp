@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <commctrl.h>
 #include <objbase.h>
 #include <shobjidl.h>
 #include <gdiplus.h>
@@ -38,6 +39,34 @@ void enable_per_monitor_dpi()
         reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDPIAware")));
     if (set_aware)
         set_aware();
+}
+
+// Native error dialog for fatal startup paths; falls back to MessageBoxW if
+// the Common Controls v6 task dialog is unavailable.
+void show_fatal_error(const wchar_t* title, const wchar_t* message)
+{
+    HMODULE comctl = LoadLibraryW(L"comctl32.dll");
+    HRESULT hr = E_FAIL;
+    if (comctl) {
+        using TaskDialogIndirectFn = HRESULT(WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+        auto task_dialog = reinterpret_cast<TaskDialogIndirectFn>(
+            reinterpret_cast<void*>(GetProcAddress(comctl, "TaskDialogIndirect")));
+        if (task_dialog) {
+            TASKDIALOGCONFIG config = {};
+            config.cbSize = sizeof(config);
+            config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+            config.pszWindowTitle = title;
+            config.pszMainIcon = TD_ERROR_ICON;
+            config.pszContent = message;
+            config.dwCommonButtons = TDCBF_OK_BUTTON;
+            int button = 0;
+            hr = task_dialog(&config, &button, nullptr, nullptr);
+        }
+        FreeLibrary(comctl);
+        if (SUCCEEDED(hr))
+            return;
+    }
+    MessageBoxW(nullptr, message, title, MB_ICONERROR | MB_OK);
 }
 
 void write_console_line(const std::wstring& text)
@@ -127,10 +156,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         // %LOCALAPPDATA% data.
         const std::wstring data = platform::suite_data_dir();
         if (!core::dev_data_dir_is_isolated(data)) {
-            MessageBoxW(nullptr,
-                        L"LightSuite DEV could not resolve its isolated data folders. "
-                        L"Aborting instead of touching the installed app's data.",
-                        L"LightSuite DEV", MB_ICONERROR | MB_OK);
+            show_fatal_error(L"LightSuite DEV",
+                             L"LightSuite DEV could not resolve its isolated data folders. "
+                             L"Aborting instead of touching the installed app's data.");
             return 1;
         }
     }
@@ -156,10 +184,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (dev_mode && !mutex) {
         // Fail closed: a DEV instance whose isolated mutex cannot be created
         // must abort, never fall through toward the prod single-instance path.
-        MessageBoxW(nullptr,
-                    L"LightSuite DEV could not create its single-instance mutex. "
-                    L"Aborting instead of risking the installed app's instance.",
-                    L"LightSuite DEV", MB_ICONERROR | MB_OK);
+        show_fatal_error(L"LightSuite DEV",
+                         L"LightSuite DEV could not create its single-instance mutex. "
+                         L"Aborting instead of risking the installed app's instance.");
         return 1;
     }
     const bool already_running = mutex && GetLastError() == ERROR_ALREADY_EXISTS;

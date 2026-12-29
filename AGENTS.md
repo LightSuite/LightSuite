@@ -3,6 +3,13 @@
 Extends global (`~/.config/opencode/AGENTS.md`) and workspace (`windows_tools/AGENTS.md`).
 Read `docs/agents/memory.md` first and update it at task close.
 
+## UI look (mandatory)
+
+**UI look**: read `windows_tools/UI-STANDARD.md` before any UI edit; it overrides older style wording.
+Known visual gaps (seen in screenshots; some captures were mid-edit: confirm in code, delete the line if already fixed, fix only when that view is in scope):
+- `Close` button on the app detail page is in-window navigation: label it `Back`.
+- Nav selection: apply the standard fill + accent pill.
+
 ## Purpose and architecture
 
 - Native Win32 C++17 hub for installing/updating/uninstalling/monitoring LightAPM, LightAPO,

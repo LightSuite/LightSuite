@@ -96,6 +96,7 @@ inline constexpr wchar_t kNext[] = L"\uE893";
 } // namespace glyph
 
 // Theme-derived colours shared by every custom-drawn surface.
+inline constexpr COLORREF kOnSolid = RGB(255, 255, 255);
 inline COLORREF style_hover_fill(const Theme& t)
 {
     return blend_color(t.bg, t.text, t.dark ? 0.10 : 0.07);
