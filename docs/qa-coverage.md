@@ -1,7 +1,7 @@
 # LightSuite - QA coverage inventory (derived from code)
 
 Source of truth: `src\ui\main_window.cpp`, `src\main.cpp`, `src\setup\setup.cpp`, `src\tests\render_main.cpp`, `src\tests\test_main.cpp`, `src\tests\test_lightlink.cpp`.
-Harnesses: `build\LightSuiteRender.exe --flows build\qa\flows` (26 flows, 330 assertions and 49 PNG per variant x light/dark x 96/144 = 4 variants, 0 failures) and `--render build\qa\renders` (35 cases x 4 variants = 140 PNG). Pure tests: `scripts\build.bat` -> `TEST_OK 306 checks`, `LIGHTLINK_TEST_OK 24 checks`.
+Harnesses: `build\LightSuiteRender.exe --flows build\qa\flows` (26 flows, 331 assertions and 49 PNG per variant x light/dark x 96/144 = 4 variants, 0 failures) and `--render build\qa\renders` (35 cases x 4 variants = 140 PNG). Pure tests: `scripts\build.bat` -> `TEST_OK 306 checks`, `LIGHTLINK_TEST_OK 24 checks`.
 Status: **probado** = driven by a flow assertion (real `find_hot`/`find_quick_hot`, `activate`/`quick_activate`, fake in-memory platform/LightLink state) or pure test; **falla** = known defect; **no cubrible** = windowless cannot drive it (HWND/message loop, modal tray menu, placement/capture, timers, async workers, real install/network/UAC); **pendiente** = drivable / not yet covered.
 
 Counts: 53 rows — probado 38, falla 0, no cubrible 11, pendiente 4.

@@ -1019,7 +1019,7 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
         // Discard changes, Refresh, Open row last. Slider internals are
         // offset to 0..max; the offset is restored when the command is
         // sent on mouse release (finish_slider_drag).
-        cl.h = 484;
+        cl.h = 504;
         auto add_row = [&](int ry, int rh, const wchar_t* label, const wchar_t* glyph, Action action) {
             add_btn(x0, ry, right - x0, rh, label, ButtonStyle::Secondary, action, true, glyph);
             cl.btns.back().is_row = true;
@@ -1036,7 +1036,9 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
                                    const std::wstring& value_text) {
             CtrlSlider s;
             s.id = id;
-            s.r = RECT{ x0, track_top, right, track_top + 20 };
+            // Track inset by the knob radius so the thumb/ring at 0 % and 100 %
+            // stays clear of the card border.
+            s.r = RECT{ x0 + 10, track_top, right - 10, track_top + 20 };
             s.value = value;
             s.max_value = maxv;
             s.enabled = has;
@@ -1050,23 +1052,23 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
         add_tone_slider(4, cl.top + 136, link_has(app, "preamp_x100"),
                         std::max(0, std::min(6000, preamp_x100 + 3000)), 6000, L"Preamp",
                         format_db_x100(preamp_x100));
-        add_tone_slider(5, cl.top + 180, link_has(app, "bass_gain_x100"),
+        add_tone_slider(5, cl.top + 188, link_has(app, "bass_gain_x100"),
                         std::max(0, std::min(4000, bass_gain_x100 + 2000)), 4000, L"Bass gain",
                         format_db_x100(bass_gain_x100));
-        add_tone_slider(6, cl.top + 224, link_has(app, "bass_freq"),
+        add_tone_slider(6, cl.top + 240, link_has(app, "bass_freq"),
                         std::max(0, std::min(180, bass_freq - 20)), 180, L"Bass freq",
                         std::to_wstring(bass_freq) + L" Hz");
-        add_btn(right - 12 - 42, cl.top + 259, 42, 24, L"", ButtonStyle::Secondary, Action::ApoToggleAutoClip, true);
+        add_btn(right - 12 - 42, cl.top + 275, 42, 24, L"", ButtonStyle::Secondary, Action::ApoToggleAutoClip, true);
         cl.btns.back().is_switch = true;
         cl.btns.back().switch_on = link_bool(app, "auto_clip", false);
-        const int by = cl.top + 298;
+        const int by = cl.top + 318;
         const bool recording = link_bool(app, "recording", false);
         const bool paused = link_bool(app, "recording_paused", false);
         add_btn(x0, by, 146, 36, recording ? L"Stop" : L"Record",
                 recording ? ButtonStyle::Danger : ButtonStyle::Primary, Action::ApoRecord, true);
         add_btn(x0 + 154, by, right - x0 - 154, 36, paused ? L"Resume" : L"Pause", ButtonStyle::Secondary,
                 Action::ApoRecordPause, recording);
-        const int dy = cl.top + 342;
+        const int dy = cl.top + 362;
         if (confirm_apo_discard_) {
             const int yes_w = 62, no_w = 62;
             const int gx = right - yes_w - 8 - no_w;
@@ -1077,16 +1079,16 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
             add_btn(x0, dy, right - x0, 36, L"Discard changes", ButtonStyle::Secondary,
                     Action::ApoDiscard, link_bool(app, "dirty", false));
         }
-        add_row(cl.top + 386, 34, L"Refresh", kGlyphRefresh, Action::ApoRefresh);
+        add_row(cl.top + 406, 34, L"Refresh", kGlyphRefresh, Action::ApoRefresh);
         const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
-        add_row(cl.top + 428, 38, open_label.c_str(), kGlyphOpen, Action::OpenApp);
+        add_row(cl.top + 448, 38, open_label.c_str(), kGlyphOpen, Action::OpenApp);
         break;
     }
     case core::AppId::Monitor: {
         // Replica of the LightMonitor tray flyout: monitor card,
         // Brightness/Contrast sliders (label+value above the track),
         // Reset brightness & contrast, Refresh, Open row last.
-        cl.h = 336;
+        cl.h = 354;
         auto add_row = [&](int ry, int rh, const wchar_t* label, const wchar_t* glyph, Action action) {
             add_btn(x0, ry, right - x0, rh, label, ButtonStyle::Secondary, action, true, glyph);
             cl.btns.back().is_row = true;
@@ -1095,7 +1097,9 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
                               const std::wstring& value_text) {
             CtrlSlider s;
             s.id = id;
-            s.r = RECT{ x0, track_top, right, track_top + 20 };
+            // Track inset by the knob radius so the thumb/ring at 0 % and 100 %
+            // stays clear of the card border.
+            s.r = RECT{ x0 + 10, track_top, right - 10, track_top + 20 };
             s.value = value;
             s.max_value = maxv;
             s.enabled = enabled;
@@ -1105,10 +1109,12 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
         };
         const int bri = link_int(app, "brightness", -1);
         const int con = link_int(app, "contrast", -1);
+        // 52 px per slider block (20 px label row + 12 px gap + 20 px track)
+        // keeps the two sliders and the Reset button visually separated.
         add_slider(0, cl.top + 126, bri >= 0, bri, 100, L"Brightness", bri >= 0 ? std::to_wstring(bri) + L"%" : L"--");
-        add_slider(1, cl.top + 170, con >= 0, con, 100, L"Contrast", con >= 0 ? std::to_wstring(con) + L"%" : L"--");
+        add_slider(1, cl.top + 178, con >= 0, con, 100, L"Contrast", con >= 0 ? std::to_wstring(con) + L"%" : L"--");
         const bool can_reset = bri >= 0 || con >= 0;
-        const int by = cl.top + 194;
+        const int by = cl.top + 212;
         if (confirm_mon_reset_) {
             const int yes_w = 62, no_w = 62;
             const int gx = right - yes_w - 8 - no_w;
@@ -1119,9 +1125,9 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
             add_btn(x0, by, right - x0, 36, L"Reset brightness & contrast", ButtonStyle::Primary,
                     Action::MonReset, can_reset);
         }
-        add_row(cl.top + 238, 34, L"Refresh", kGlyphRefresh, Action::MonRefresh);
+        add_row(cl.top + 256, 34, L"Refresh", kGlyphRefresh, Action::MonRefresh);
         const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
-        add_row(cl.top + 280, 38, open_label.c_str(), kGlyphOpen, Action::OpenApp);
+        add_row(cl.top + 298, 38, open_label.c_str(), kGlyphOpen, Action::OpenApp);
         break;
     }
     case core::AppId::Music: {
@@ -1232,6 +1238,9 @@ int MainWindow::slider_display_value(const CtrlSlider& slider) const
 {
     if (drag_slider_ == slider.id)
         return drag_value_;
+    if (pending_slider_id_ == slider.id && pending_slider_app_ == page_app_ &&
+        GetTickCount64() < pending_slider_until_ && pending_slider_value_ != slider.value)
+        return pending_slider_value_;
     return slider.value;
 }
 
@@ -1254,6 +1263,7 @@ void MainWindow::begin_slider_drag(int id, int lx)
         return;
     drag_slider_ = id;
     drag_value_ = slider_value_from_x(id, lx);
+    pending_slider_id_ = -1;
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -1280,6 +1290,12 @@ void MainWindow::finish_slider_drag()
         send_link_command_int(app, "bass_gain_set", value - 2000);
     else if (id == 6)
         send_link_command_int(app, "bass_freq_set", value + 20);
+    // Hold the chosen value in the UI until the app applies it and the fresh
+    // LightLink state comes back (bounded by a short timeout).
+    pending_slider_app_ = app;
+    pending_slider_id_ = id;
+    pending_slider_value_ = value;
+    pending_slider_until_ = GetTickCount64() + 2500;
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -1288,6 +1304,10 @@ void MainWindow::clear_slider_state()
 {
     drag_slider_ = -1;
     drag_value_ = 0;
+    pending_slider_app_ = -1;
+    pending_slider_id_ = -1;
+    pending_slider_value_ = 0;
+    pending_slider_until_ = 0;
 }
 
 // ------------------------------------------------------------- release check --
@@ -2740,20 +2760,23 @@ void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
         for (const auto& s : cl.sliders) {
             txt(c, fonts_.body, s.label, x0, s.r.top - 20, x0 + 140, s.r.top, DT_LEFT | DT_END_ELLIPSIS,
                 s.enabled ? theme_.text : theme_.text2);
+            // Read the same display value as the track/knob so the label never
+            // snaps back to the old published number between release and echo.
+            const int value = slider_display_value(s);
             std::wstring vt = s.value_text;
-            if (s.enabled && drag_slider_ == s.id) {
+            if (s.enabled) {
                 if (s.id == 4)
-                    vt = format_db_x100(drag_value_ - 3000);
+                    vt = format_db_x100(value - 3000);
                 else if (s.id == 5)
-                    vt = format_db_x100(drag_value_ - 2000);
+                    vt = format_db_x100(value - 2000);
                 else if (s.id == 6)
-                    vt = std::to_wstring(drag_value_ + 20) + L" Hz";
+                    vt = std::to_wstring(value + 20) + L" Hz";
             }
             txt(c, fonts_.card_title, vt, right - 90, s.r.top - 20, right, s.r.top, DT_RIGHT,
                 s.enabled ? theme_.text : theme_.text2);
         }
-        pill(c, x0, top + 252, right, top + 290, 10, inner, theme_.border);
-        txt(c, fonts_.body, L"Auto clip", x0 + 12, top + 259, right - 62, top + 283, DT_LEFT, theme_.text);
+        pill(c, x0, top + 272, right, top + 310, 10, inner, theme_.border);
+        txt(c, fonts_.body, L"Auto clip", x0 + 12, top + 279, right - 62, top + 303, DT_LEFT, theme_.text);
         break;
     }
     case core::AppId::Monitor: {
@@ -2768,9 +2791,10 @@ void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
         for (const auto& s : cl.sliders) {
             txt(c, fonts_.body, s.label, x0, s.r.top - 20, x0 + 140, s.r.top, DT_LEFT | DT_END_ELLIPSIS,
                 s.enabled ? theme_.text : theme_.text2);
-            std::wstring vt = s.value_text;
-            if (s.enabled && drag_slider_ == s.id)
-                vt = std::to_wstring(drag_value_) + L"%";
+            // Same display value as the track/knob: keeps the chosen number
+            // after release until the app echoes it (no 0 -> 8 -> 0 flicker).
+            const std::wstring vt =
+                s.enabled ? std::to_wstring(slider_display_value(s)) + L"%" : s.value_text;
             txt(c, fonts_.card_title, vt, right - 64, s.r.top - 20, right, s.r.top, DT_RIGHT,
                 s.enabled ? theme_.text : theme_.text2);
         }
@@ -2804,8 +2828,10 @@ void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
         }
         txt(c, fonts_.icons, kGlyphVolume, x0, top + 174, x0 + 24, top + 194, DT_LEFT, theme_.text2);
         int vol = std::max(0, std::min(100, link_int(app, "volume", 0)));
-        if (drag_slider_ == 2)
-            vol = drag_value_;
+        for (const auto& s : cl.sliders) {
+            if (s.id == 2)
+                vol = std::max(0, std::min(100, slider_display_value(s)));
+        }
         txt(c, fonts_.card_title, std::to_wstring(vol) + L"%", right - 48, top + 172, right, top + 196, DT_RIGHT,
             theme_.text);
         break;

@@ -380,6 +380,13 @@ private:
     bool slider_active_[kSliderCount]{};
     int drag_slider_ = -1;
     int drag_value_ = 0;
+    // Optimistic value for the slider just released: keeps showing the chosen
+    // value until the app's fresh LightLink state reflects it (no snap-back
+    // to the old value while the command is being applied).
+    int pending_slider_app_ = -1;
+    int pending_slider_id_ = -1;
+    int pending_slider_value_ = 0;
+    ULONGLONG pending_slider_until_ = 0;
 
     // catalog check
     bool checking_ = false;

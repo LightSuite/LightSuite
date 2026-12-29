@@ -1921,6 +1921,15 @@ void flow_app_apo_replica()
         const wchar_t* cmd = id == 4 ? L"apo:preamp_set:" : (id == 5 ? L"apo:bass_gain_set:" : L"apo:bass_freq_set:");
         flow_assert(f, L"slider." + std::to_wstring(id) + L".cmd", link_last_is(link_int_cmd(cmd, arg)),
                     L"command on release");
+        if (id == 4) {
+            // The replica keeps the chosen value until the app's state echoes
+            // it instead of snapping back to the old published value.
+            MainWindow::CtrlSlider old;
+            old.id = id;
+            old.value = 0;
+            flow_assert(f, L"slider.hold", g_win->slider_display_value(old) == value,
+                        L"chosen value held until app state echoes");
+        }
     }
     const int before = fakes::state().launch_calls;
     click_hot(MainWindow::Action::OpenApp, 1, f, L"open_row");
