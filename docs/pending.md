@@ -12,3 +12,4 @@ Open items (not verified in repo):
 - Quick panel actions (`Open`/`Install`/`Update`, refresh, row click) against the live tray.
 - Dark theme review; high-DPI (125–200%)/multi-monitor placement; keyboard focus/accessibility pass.
 - Cross-app recipes (Game Mode, recording cues, now-playing chip), hub self-update check, `--quick` second-instance forwarding, tray balloon/toast, remember-last-page/open-at-login live state.
+- Repo README still shows the old `docs/screenshots/suite-collage.png` (6 apps, corner icons overlapping apps); regenerate it with the new LightSuite org collage layout (9 apps, header icons) and update `scripts\make-readme-collages.py` so reruns keep the new grid.
