@@ -736,11 +736,19 @@ void MainWindow::poll_links()
     // snapshot per app for running plus another per app for its window).
     const std::vector<platform::AppRuntimeState> runtime = platform::apps_runtime_states();
     for (int i = 0; i < kAppCount; ++i) {
+        const bool snap_running = i < static_cast<int>(runtime.size()) &&
+                                  runtime[static_cast<size_t>(i)].running;
         LightLinkState st;
         bool ok = !platform::suite_dev_mode() && lightlink_read_state(app_key_utf8(i).c_str(), &st);
         if (ok) {
             const long long updated = lightlink_get_int(&st, "updated", 0);
             if (updated <= 0 || now - updated > 4000 || now < updated - 5000)
+                ok = false;
+            // A state file left behind by an app that just exited stays
+            // "recent" for a few seconds; only trust it while the process is
+            // actually alive, otherwise the replica/quick-panel would show a
+            // dead app as Running and commands would go to a dead mailbox.
+            if (ok && !snap_running)
                 ok = false;
         }
         AppState& a = apps_[i];
@@ -774,16 +782,16 @@ void MainWindow::poll_links()
                 lightlink_state_clear(&a.link.state);
             a.link.linked = false;
         }
-        const bool snap_running = i < static_cast<int>(runtime.size()) &&
-                                  runtime[static_cast<size_t>(i)].running;
-        const bool snap_window_visible = i < static_cast<int>(runtime.size()) &&
-                                         runtime[static_cast<size_t>(i)].window_visible;
-        const bool running = a.link.linked || snap_running;
+        // Linked states are only accepted for live processes, so `running`
+        // follows the real process snapshot (no stale "Running" ghosts).
+        const bool running = snap_running || a.link.linked;
         if (running != a.installed.running) {
             a.installed.running = running;
             changed = true;
             changed_mask |= (1 << i);
         }
+        const bool snap_window_visible = i < static_cast<int>(runtime.size()) &&
+                                         runtime[static_cast<size_t>(i)].window_visible;
         const bool window_visible = running && snap_window_visible;
         if (window_visible != a.window_visible) {
             a.window_visible = window_visible;

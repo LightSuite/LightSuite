@@ -1,7 +1,7 @@
 # LightSuite - QA coverage inventory (derived from code)
 
 Source of truth: `src\ui\main_window.cpp`, `src\main.cpp`, `src\setup\setup.cpp`, `src\tests\render_main.cpp`, `src\tests\test_main.cpp`, `src\tests\test_lightlink.cpp`.
-Harnesses: `build\LightSuiteRender.exe --flows build\qa\flows` (25 flows, 327 assertions and 49 PNG per variant x light/dark x 96/144 = 4 variants, 0 failures) and `--render build\qa\renders` (35 cases x 4 variants = 140 PNG). Pure tests: `scripts\build.bat` -> `TEST_OK 306 checks`, `LIGHTLINK_TEST_OK 24 checks`.
+Harnesses: `build\LightSuiteRender.exe --flows build\qa\flows` (26 flows, 330 assertions and 49 PNG per variant x light/dark x 96/144 = 4 variants, 0 failures) and `--render build\qa\renders` (35 cases x 4 variants = 140 PNG). Pure tests: `scripts\build.bat` -> `TEST_OK 306 checks`, `LIGHTLINK_TEST_OK 24 checks`.
 Status: **probado** = driven by a flow assertion (real `find_hot`/`find_quick_hot`, `activate`/`quick_activate`, fake in-memory platform/LightLink state) or pure test; **falla** = known defect; **no cubrible** = windowless cannot drive it (HWND/message loop, modal tray menu, placement/capture, timers, async workers, real install/network/UAC); **pendiente** = drivable / not yet covered.
 
 Counts: 53 rows — probado 38, falla 0, no cubrible 11, pendiente 4.
@@ -37,8 +37,8 @@ Counts: 53 rows — probado 38, falla 0, no cubrible 11, pendiente 4.
 | Music: Prev, Play/Pause, Next, Log volume switch, ReplayGain switch, Volume slider, Open LightMusic | `main_window.cpp:1903-1917` | probado | `app_music_replica` (prev, play_pause, next, log_volume, replaygain, slider.cmd, open_row) |
 | Cleaner: Analyze now, Boost (+ inline confirm No/Yes -> boost), busy disables Boost/Analyze, Open LightCleaner | `main_window.cpp:1918-1938` | probado | `app_cleaner_replica` (analyze, boost.*, busy.disabled, open_row) |
 | TaskMgr: read-only LightLink summary (CPU/memory, top process, process count, up time), Update row, Open LightTaskMgr; no commands sent | `main_window.cpp:1186-1197,2827-2871` | probado | `app_taskmgr_replica` (replica.hots, replica.read_only, update.*, open_row); renders `app/taskmgr-linked,taskmgr-unlinked` |
-| Replica visibility gating (linked fresh state; installed+running) | `main_window.cpp:811-825` | probado | `replica.visible` / `replica.hots` asserts in all 6 replica flows; renders linked/unlinked |
-| LightLink state poll/freshness (4 s), window_visible/running detection, command send failure notice | `main_window.cpp:601-747,749-767` | pendiente | flows inject link state; file bus covered by `LIGHTLINK_TEST_OK 24`, but `poll_links` freshness/notice not driven windowless |
+| Replica visibility gating (fresh state accepted only while the app process is actually alive; installed+running) | `main_window.cpp` `poll_links` (`ok && !snap_running -> reject`), replica gates | probado | `app_stale_link_closed` (stale fresh state of dead app ignored; live state accepted); `replica.visible` / `replica.hots` asserts in all 6 replica flows; renders linked/unlinked |
+| LightLink state poll/freshness (4 s + live process requirement), window_visible/running detection, no commands to dead mailboxes, command send failure notice | `main_window.cpp:601-747,749-767` | probado (freshness/process gate) | `app_stale_link_closed` (stale_state_ignored, live_state_linked, no_commands_sent); file bus covered by `LIGHTLINK_TEST_OK 24`; send-failure notice still injected by flows |
 
 ## Settings
 

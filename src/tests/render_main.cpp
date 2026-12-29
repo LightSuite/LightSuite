@@ -175,11 +175,27 @@ BOOL fake_invalidate_rect(HWND hwnd, const RECT* rect, BOOL erase)
     return TRUE;
 }
 
+bool g_fake_fresh_link = false; // render the fake LightLink state file as fresh ("taskmgr")
+
 int fake_lightlink_read_state(const char* key, LightLinkState* out)
 {
+    // Windowless harness: never read the user's real LightLink mailbox/state
+    // files. Opt-in fake fresh state for the stale-state flow only.
+    if (g_fake_fresh_link && key && std::strcmp(key, "taskmgr") == 0 && out) {
+        lightlink_state_clear(out);
+        lightlink_state_set_int(out, "cpu_percent", 55);
+        // "updated" is a reserved key (only lightlink_publish writes it), so
+        // append it directly to mimic a just-published fresh state file.
+        if (out->count < LIGHTLINK_MAX_FIELDS) {
+            LightLinkField& f = out->fields[out->count++];
+            std::snprintf(f.key, sizeof(f.key), "updated");
+            std::snprintf(f.value, sizeof(f.value), "%lld", lightlink_now_ms());
+        }
+        return 1;
+    }
     (void)key;
     (void)out;
-    return 0; // never read the user's real LightLink mailbox/state files
+    return 0;
 }
 
 int fake_lightlink_send_command(const char* key, const char* cmd, const char* arg)
@@ -484,6 +500,7 @@ void link_str(int idx, const char* key, const char* value)
 void reset_state()
 {
     auto& w = *g_win;
+    g_fake_fresh_link = false;
     for (auto& app : w.apps_)
         app = MainWindow::AppState{};
     w.page_ = MainWindow::Page::Home;
@@ -2057,6 +2074,39 @@ void flow_app_cleaner_replica()
     flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1, L"Open LightCleaner launches");
 }
 
+// A freshly exited app leaves its LightLink state file behind for a few
+// seconds. poll_links must only honour that state while the process is alive,
+// otherwise the app shows as Running (stale replica/quick panel) and commands
+// are written into a dead mailbox.
+void flow_stale_link_closed_app()
+{
+    const wchar_t* f = L"app_stale_link_closed";
+    flow_begin();
+    fake_install(5, L"1.1.0", true, false);
+    sync_state();
+    g_win->settings_.start_mode = core::StartMode::Off;
+    for (int i = 0; i < core::app_count(); ++i)
+        g_win->settings_.app_start_mode[static_cast<size_t>(i)] = 2; // Off
+    // LightTaskMgr just exited, but its state file still carries a fresh timestamp.
+    fakes::state().apps[5].running = false;
+    fakes::state().apps[5].window_visible = false;
+    g_fake_fresh_link = true;
+    g_win->poll_links();
+    flow_assert(f, L"stale_state_ignored",
+                !g_win->apps_[5].link.linked && !g_win->apps_[5].installed.running,
+                L"fresh LightLink state of a dead app must not keep it Running");
+    // While the process is alive the same fresh state is accepted.
+    fakes::state().apps[5].running = true;
+    g_win->poll_links();
+    flow_assert(f, L"live_state_linked",
+                g_win->apps_[5].link.linked && g_win->apps_[5].installed.running &&
+                    g_win->link_int(5, "cpu_percent", 0) == 55,
+                L"fresh state accepted while the app process runs");
+    g_fake_fresh_link = false;
+    flow_assert(f, L"no_commands_sent", fakes::state().link_sent.empty(),
+                L"no LightLink commands sent to the dead app");
+}
+
 void flow_app_taskmgr_replica()
 {
     const wchar_t* f = L"app_taskmgr_replica";
@@ -2503,6 +2553,7 @@ void run_flow_suite()
     flow_app_monitor_replica();
     flow_app_music_replica();
     flow_app_cleaner_replica();
+    flow_stale_link_closed_app();
     flow_app_taskmgr_replica();
     flow_settings_toggles_modes();
     flow_settings_overrides();
