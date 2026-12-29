@@ -1,5 +1,6 @@
 #include "core/catalog.h"
 #include "core/identity.h"
+#include "core/ui_scale.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -40,7 +41,7 @@ ReleaseInfo make_release(std::initializer_list<const wchar_t*> names) {
 }
 
 void test_catalog() {
-    CHECK(app_count() == 6);
+    CHECK(app_count() == 7);
 
     CHECK(app_at(0).id == AppId::Apm);
     CHECK(app_at(1).id == AppId::Apo);
@@ -48,6 +49,7 @@ void test_catalog() {
     CHECK(app_at(3).id == AppId::Music);
     CHECK(app_at(4).id == AppId::Cleaner);
     CHECK(app_at(5).id == AppId::TaskMgr);
+    CHECK(app_at(6).id == AppId::Explorer);
 
     CHECK(app_info(AppId::Apm).name == std::wstring(L"LightAPM"));
     CHECK(app_info(AppId::Apo).name == std::wstring(L"LightAPO"));
@@ -55,6 +57,7 @@ void test_catalog() {
     CHECK(app_info(AppId::Music).name == std::wstring(L"LightMusic"));
     CHECK(app_info(AppId::Cleaner).name == std::wstring(L"LightCleaner"));
     CHECK(app_info(AppId::TaskMgr).name == std::wstring(L"LightTaskMgr"));
+    CHECK(app_info(AppId::Explorer).name == std::wstring(L"LightExplorer"));
 
     CHECK(app_at(0).key == std::wstring(L"apm"));
     CHECK(app_at(1).short_name == std::wstring(L"APO"));
@@ -66,6 +69,11 @@ void test_catalog() {
     CHECK(app_at(5).repo == std::wstring(L"LightTaskMgr"));
     CHECK(app_at(5).exe_name == std::wstring(L"LightTaskMgr.exe"));
     CHECK(app_at(5).uninstall_key == std::wstring(L"LightTaskMgr"));
+    CHECK(app_at(6).key == std::wstring(L"explorer"));
+    CHECK(app_at(6).short_name == std::wstring(L"Explorer"));
+    CHECK(app_at(6).repo == std::wstring(L"LightExplorer"));
+    CHECK(app_at(6).exe_name == std::wstring(L"LightExplorer.exe"));
+    CHECK(app_at(6).uninstall_key == std::wstring(L"LightExplorer"));
 
     CHECK(app_at(0).category == std::wstring(L"Performance"));
     CHECK(app_at(1).category == std::wstring(L"Audio"));
@@ -73,6 +81,7 @@ void test_catalog() {
     CHECK(app_at(3).category == std::wstring(L"Music"));
     CHECK(app_at(4).category == std::wstring(L"Maintenance"));
     CHECK(app_at(5).category == std::wstring(L"System"));
+    CHECK(app_at(6).category == std::wstring(L"Files"));
 
     CHECK(app_at(0).tagline ==
           std::wstring(L"APM, FPS and hardware overlay for gaming."));
@@ -86,6 +95,8 @@ void test_catalog() {
           std::wstring(L"Cleaner, startup manager and scheduler."));
     CHECK(app_at(5).tagline ==
           std::wstring(L"Task manager with LightCleaner tools."));
+    CHECK(app_at(6).tagline ==
+          std::wstring(L"Fast native file manager with Windows 11 look."));
 
     CHECK(app_at(0).description ==
           std::wstring(L"Tracks your actions per minute with a live overlay, an optional "
@@ -111,6 +122,11 @@ void test_catalog() {
           std::wstring(L"Monitors processes and performance, manages startup apps and "
                        L"services, shows users and app history, and includes "
                        L"LightCleaner tools in one native window."));
+    CHECK(app_at(6).description ==
+          std::wstring(L"Fast native file manager with tabs, all Explorer views, preview "
+                       L"and details panes, search, and real file operations. Optional "
+                       L"per-user Explorer integration opens folders or makes it the "
+                       L"default file manager."));
 
     // Suite installs must never let the setup launch the app afterwards:
     // every setup_args carries --no-launch (manual installs keep theirs).
@@ -120,16 +136,29 @@ void test_catalog() {
     CHECK(app_at(3).setup_args == std::wstring(L"--unattended --no-launch"));
     CHECK(app_at(4).setup_args == std::wstring(L"--unattended --no-launch"));
     CHECK(app_at(5).setup_args == std::wstring(L"--unattended --no-launch"));
+    CHECK(app_at(6).setup_args == std::wstring(L"--silent --no-launch"));
     CHECK(app_at(0).uninstall_args == std::wstring(L"--uninstall --unattended"));
     CHECK(app_at(1).uninstall_args == std::wstring(L"--uninstall --quiet"));
     CHECK(app_at(4).uninstall_args == std::wstring(L"--uninstall --unattended"));
     CHECK(app_at(5).uninstall_args == std::wstring(L"--uninstall --unattended"));
+    CHECK(app_at(6).uninstall_args == std::wstring(L"--uninstall --silent --no-launch"));
     CHECK(app_at(2).launch_args == std::wstring(L"--window"));
     CHECK(app_at(0).launch_args == std::wstring(L""));
     CHECK(app_at(1).launch_args == std::wstring(L""));
     CHECK(app_at(3).launch_args == std::wstring(L""));
     CHECK(app_at(4).launch_args == std::wstring(L""));
     CHECK(app_at(5).launch_args == std::wstring(L""));
+    CHECK(app_at(6).launch_args == std::wstring(L""));
+
+    // Per-user asInvoker setup/uninstall for LightExplorer; the other apps
+    // stay elevated setups with background launch; state-only LightLink
+    // publishers never receive commands.
+    CHECK(app_at(6).per_user);
+    CHECK(!app_at(0).per_user && !app_at(5).per_user);
+    CHECK(!app_at(6).background_launch);
+    CHECK(app_at(0).background_launch && app_at(5).background_launch);
+    CHECK(app_at(6).link_read_only && app_at(5).link_read_only);
+    CHECK(!app_at(0).link_read_only);
 
     CHECK(app_from_key(L"apm") == AppId::Apm);
     CHECK(app_from_key(L"apo") == AppId::Apo);
@@ -137,33 +166,34 @@ void test_catalog() {
     CHECK(app_from_key(L"music") == AppId::Music);
     CHECK(app_from_key(L"cleaner") == AppId::Cleaner);
     CHECK(app_from_key(L"taskmgr") == AppId::TaskMgr);
+    CHECK(app_from_key(L"explorer") == AppId::Explorer);
     CHECK(app_from_key(L"unknown") == AppId::Count);
     CHECK(app_from_key(L"") == AppId::Count);
     CHECK(app_from_key(L"LightAPM") == AppId::Count);
 }
 
 void test_taskmgr_release() {
-    // LightTaskMgr v1.1.0 release naming: setup exe + win64 zip + .sha256
+    // LightTaskMgr v1.2.1 release naming: setup exe + win64 zip + .sha256
     // sidecars; the hub picks the setup exe and its sidecar by name.
     const ReleaseInfo release = parse_release_json(R"json(
     {
-      "tag_name": "v1.1.0",
+      "tag_name": "v1.2.1",
       "assets": [
-        {"name": "LightTaskMgr-v1.1.0-win64.zip", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.1.0/LightTaskMgr-v1.1.0-win64.zip", "size": 4100000},
-        {"name": "LightTaskMgr-v1.1.0-win64.zip.sha256", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.1.0/LightTaskMgr-v1.1.0-win64.zip.sha256", "size": 64},
-        {"name": "LightTaskMgr-v1.1.0-win64-setup.exe", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.1.0/LightTaskMgr-v1.1.0-win64-setup.exe", "size": 5200000},
-        {"name": "LightTaskMgr-v1.1.0-win64-setup.exe.sha256", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.1.0/LightTaskMgr-v1.1.0-win64-setup.exe.sha256", "size": 64}
+        {"name": "LightTaskMgr-v1.2.1-win64.zip", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.2.1/LightTaskMgr-v1.2.1-win64.zip", "size": 4100000},
+        {"name": "LightTaskMgr-v1.2.1-win64.zip.sha256", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.2.1/LightTaskMgr-v1.2.1-win64.zip.sha256", "size": 64},
+        {"name": "LightTaskMgr-v1.2.1-win64-setup.exe", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.2.1/LightTaskMgr-v1.2.1-win64-setup.exe", "size": 5200000},
+        {"name": "LightTaskMgr-v1.2.1-win64-setup.exe.sha256", "browser_download_url": "https://github.com/LightSuite/LightTaskMgr/releases/download/v1.2.1/LightTaskMgr-v1.2.1-win64-setup.exe.sha256", "size": 64}
       ]
     }
     )json");
     CHECK(release.valid);
-    CHECK(version_is(release.version, 1, 1, 0));
+    CHECK(version_is(release.version, 1, 2, 1));
     const ReleaseAsset* picked = pick_install_asset(release);
     CHECK(picked != nullptr);
-    CHECK(picked != nullptr && picked->name == std::wstring(L"LightTaskMgr-v1.1.0-win64-setup.exe"));
+    CHECK(picked != nullptr && picked->name == std::wstring(L"LightTaskMgr-v1.2.1-win64-setup.exe"));
     const ReleaseAsset* checksum = picked ? find_checksum_asset(release, *picked) : nullptr;
     CHECK(checksum != nullptr);
-    CHECK(checksum != nullptr && checksum->name == std::wstring(L"LightTaskMgr-v1.1.0-win64-setup.exe.sha256"));
+    CHECK(checksum != nullptr && checksum->name == std::wstring(L"LightTaskMgr-v1.2.1-win64-setup.exe.sha256"));
 
     // Per-app start-mode override uses the LightLink key "taskmgr".
     Settings s;
@@ -174,6 +204,41 @@ void test_taskmgr_release() {
     CHECK(round.app_start_mode[static_cast<size_t>(AppId::TaskMgr)] ==
           static_cast<int>(StartMode::Silent));
     CHECK(effective_start_mode(round, AppId::TaskMgr) == StartMode::Silent);
+}
+
+void test_explorer_release() {
+    // LightExplorer release naming: setup exe + win64 zip + .sha256 sidecars;
+    // the hub picks the per-user setup exe and its sidecar by name.
+    const ReleaseInfo release = parse_release_json(R"json(
+    {
+      "tag_name": "v0.1.8",
+      "assets": [
+        {"name": "LightExplorer-v0.1.8-win64.zip", "browser_download_url": "https://github.com/LightSuite/LightExplorer/releases/download/v0.1.8/LightExplorer-v0.1.8-win64.zip", "size": 2800000},
+        {"name": "LightExplorer-v0.1.8-win64.zip.sha256", "browser_download_url": "https://github.com/LightSuite/LightExplorer/releases/download/v0.1.8/LightExplorer-v0.1.8-win64.zip.sha256", "size": 64},
+        {"name": "LightExplorer-v0.1.8-win64-setup.exe", "browser_download_url": "https://github.com/LightSuite/LightExplorer/releases/download/v0.1.8/LightExplorer-v0.1.8-win64-setup.exe", "size": 3500000},
+        {"name": "LightExplorer-v0.1.8-win64-setup.exe.sha256", "browser_download_url": "https://github.com/LightSuite/LightExplorer/releases/download/v0.1.8/LightExplorer-v0.1.8-win64-setup.exe.sha256", "size": 64}
+      ]
+    }
+    )json");
+    CHECK(release.valid);
+    CHECK(version_is(release.version, 0, 1, 8));
+    const ReleaseAsset* picked = pick_install_asset(release);
+    CHECK(picked != nullptr);
+    CHECK(picked != nullptr && picked->name == std::wstring(L"LightExplorer-v0.1.8-win64-setup.exe"));
+    const ReleaseAsset* checksum = picked ? find_checksum_asset(release, *picked) : nullptr;
+    CHECK(checksum != nullptr);
+    CHECK(checksum != nullptr && checksum->name == std::wstring(L"LightExplorer-v0.1.8-win64-setup.exe.sha256"));
+
+    // Per-app start-mode override uses the LightLink key "explorer".
+    Settings s;
+    s.app_start_mode[static_cast<size_t>(AppId::Explorer)] = static_cast<int>(StartMode::Silent);
+    const std::string text = serialize_settings(s);
+    CHECK(text.find("start_explorer=silent\n") != std::string::npos);
+    const Settings round = parse_settings(text);
+    CHECK(round.app_start_mode[static_cast<size_t>(AppId::Explorer)] ==
+          static_cast<int>(StartMode::Silent));
+    CHECK(effective_start_mode(round, AppId::Explorer) == StartMode::Silent);
+    CHECK(effective_start_mode(parse_settings(""), AppId::Explorer) == StartMode::Off);
 }
 
 void test_versions() {
@@ -607,17 +672,29 @@ void test_identity() {
     CHECK(!dev_data_dir_is_isolated(L"C:\\LightSuite-DEVX\\LightSuite-DEVX"));
 }
 
+void test_ui_scale() {
+    CHECK(resolve_ui_dpi(96, 1920, 1040, 960, 640) == 96);
+    CHECK(resolve_ui_dpi(96, 2560, 1400, 960, 640) == 129);
+    CHECK(resolve_ui_dpi(96, 3840, 2120, 960, 640) == 196);
+    CHECK(resolve_ui_dpi(144, 3840, 2120, 960, 640) == 196);
+    CHECK(resolve_ui_dpi(96, 1280, 672, 960, 640) == 90);
+    CHECK(resolve_ui_dpi(0, 1920, 1040, 960, 640) == 96);
+    CHECK(resolve_ui_dpi(120, 0, 0, 960, 640) == 120);
+}
+
 } // namespace
 
 int main() {
     test_catalog();
     test_taskmgr_release();
+    test_explorer_release();
     test_versions();
     test_releases();
     test_assets();
     test_settings();
     test_format_bytes();
     test_identity();
+    test_ui_scale();
 
     if (g_failures != 0) {
         std::printf("TEST_FAIL %d of %d checks failed\n", g_failures, g_checks);

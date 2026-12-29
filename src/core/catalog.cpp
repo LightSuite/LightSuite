@@ -100,6 +100,27 @@ const AppInfo kApps[] = {
         L"--unattended --no-launch",
         L"--uninstall --unattended",
         L"",
+        false,
+        true,
+        true,
+    },
+    {
+        AppId::Explorer,
+        L"explorer",
+        L"LightExplorer",
+        L"Explorer",
+        L"LightExplorer",
+        L"LightExplorer.exe",
+        L"LightExplorer",
+        L"Files",
+        L"Fast native file manager with Windows 11 look.",
+        L"Fast native file manager with tabs, all Explorer views, preview and details panes, search, and real file operations. Optional per-user Explorer integration opens folders or makes it the default file manager.",
+        L"--silent --no-launch",
+        L"--uninstall --silent --no-launch",
+        L"",
+        true,
+        false,
+        true,
     },
 };
 
@@ -408,7 +429,8 @@ Settings parse_settings(const std::string& text) {
                    parse_app_mode("start_monitor", AppId::Monitor) ||
                    parse_app_mode("start_music", AppId::Music) ||
                    parse_app_mode("start_cleaner", AppId::Cleaner) ||
-                   parse_app_mode("start_taskmgr", AppId::TaskMgr)) {
+                   parse_app_mode("start_taskmgr", AppId::TaskMgr) ||
+                   parse_app_mode("start_explorer", AppId::Explorer)) {
             // Per-app override key handled above.
         } else if (key == "silent_background") {
             // Legacy boolean written by earlier builds: 0 = launcher only.

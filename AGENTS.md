@@ -6,8 +6,11 @@ Read `docs/agents/memory.md` first and update it at task close.
 ## Purpose and architecture
 
 - Native Win32 C++17 hub for installing/updating/uninstalling/monitoring LightAPM, LightAPO,
-  LightMonitor, LightMusic, LightCleaner, and LightTaskMgr, and mirroring panels through LightLink.
-  `lightlink.c` stays valid C (C99+), vendored unchanged across apps.
+  LightMonitor, LightMusic, LightCleaner, LightTaskMgr, and LightExplorer, and mirroring panels
+  through LightLink. `lightlink.c` stays valid C (C99+), vendored unchanged across apps.
+- Per-user apps (LightExplorer) use `per_user` catalog entries: asInvoker setup/uninstall
+  (`--silent --no-launch`, never `runas`), installed under `%LOCALAPPDATA%\Programs\<name>`;
+  state-only LightLink publishers (`link_read_only`) never receive commands.
 - `src/core/`: pure logic (`catalog.*`, `json.*`, `identity.h`, `lightlink.*`); keep free of
   Win32 UI and testable in `test_main.cpp`.
 - `src/platform/`: `platform.cpp` (paths/settings/HKCU Run/cache/shell/DEV walls),

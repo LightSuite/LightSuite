@@ -296,6 +296,11 @@ private:
     void paint_splash(HDC dc, int w, int h, const RECT* dirty = nullptr);
     void poll_startup_wait();
 
+    // resolution-adaptive UI scale (main window, quick panel, splash)
+    void sync_resolution_scale(int monitor_dpi, HWND anchor, const RECT* suggested, bool recenter);
+    int outer_window_width() const;
+    int outer_window_height() const;
+
     // painting
     void rebuild_hot();
     void add_hot(int l, int t, int r, int b, Action action, int arg = 0);
@@ -345,6 +350,7 @@ private:
     Theme theme_;
     SuiteFonts fonts_;
     int dpi_ = 96;
+    int monitor_dpi_ = 96;
     Page page_ = Page::Home;
     int page_app_ = 0;
     bool confirm_uninstall_ = false;

@@ -8,6 +8,7 @@
 204 ICON "icons\\lightmusic.ico"
 205 ICON "icons\\lightcleaner.ico"
 206 ICON "icons\\lighttaskmgr.ico"
+207 ICON "icons\\lightexplorer.ico"
 
 1 24 "app.manifest"
 

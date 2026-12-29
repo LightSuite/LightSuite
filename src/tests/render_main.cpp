@@ -175,15 +175,26 @@ BOOL fake_invalidate_rect(HWND hwnd, const RECT* rect, BOOL erase)
     return TRUE;
 }
 
-bool g_fake_fresh_link = false; // render the fake LightLink state file as fresh ("taskmgr")
+bool g_fake_fresh_link = false; // fake fresh LightLink state files (taskmgr + explorer)
 
 int fake_lightlink_read_state(const char* key, LightLinkState* out)
 {
     // Windowless harness: never read the user's real LightLink mailbox/state
-    // files. Opt-in fake fresh state for the stale-state flow only.
-    if (g_fake_fresh_link && key && std::strcmp(key, "taskmgr") == 0 && out) {
+    // files. Opt-in fake fresh state for the stale-state and Explorer flows.
+    if (g_fake_fresh_link && key && out) {
         lightlink_state_clear(out);
-        lightlink_state_set_int(out, "cpu_percent", 55);
+        if (std::strcmp(key, "taskmgr") == 0) {
+            lightlink_state_set_int(out, "cpu_percent", 55);
+        } else if (std::strcmp(key, "explorer") == 0) {
+            lightlink_state_set_int(out, "visible", 1);
+            lightlink_state_set(out, "folder_name", "Documents");
+            lightlink_state_set_int(out, "item_count", 24);
+            lightlink_state_set_int(out, "selected_count", 2);
+            lightlink_state_set(out, "view", "Details");
+            lightlink_state_set_int(out, "dark", 0);
+        } else {
+            return 0;
+        }
         // "updated" is a reserved key (only lightlink_publish writes it), so
         // append it directly to mimic a just-published fresh state file.
         if (out->count < LIGHTLINK_MAX_FIELDS) {
@@ -530,6 +541,7 @@ void reset_state()
     w.settings_.app_start_mode[3] = 2;  // Off
     w.settings_.app_start_mode[4] = -1; // Auto
     w.settings_.app_start_mode[5] = -1; // Auto
+    w.settings_.app_start_mode[6] = -1; // Auto
     w.splash_apps_.fill(false);
     w.startup_wait_.fill(false);
     w.hover_ = MainWindow::Key{};
@@ -579,7 +591,8 @@ void base_mixed()
     set_release(2, L"0.9.0", L"0.9.0", 3100000);
     set_release(3, L"", L"1.7.3", 5600000);
     set_release(4, L"", L"0.4.0", 2900000);
-    set_release(5, L"", L"1.1.0", 3800000);
+    set_release(5, L"", L"1.2.1", 3800000);
+    set_release(6, L"", L"0.1.8", 3500000);
 }
 
 bool apply_case(const wchar_t* screen, const wchar_t* name)
@@ -712,8 +725,8 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
         } else if (wcscmp(name, L"taskmgr-linked") == 0) {
             w.page_ = MainWindow::Page::App;
             w.page_app_ = 5;
-            set_installed(5, L"1.0.3", true, false);
-            set_release(5, L"1.0.3", L"1.1.0", 3800000);
+            set_installed(5, L"1.2.0", true, false);
+            set_release(5, L"1.2.0", L"1.2.1", 3800000);
             link_begin(5);
             link_int(5, "cpu_percent", 37);
             link_int(5, "mem_percent", 62);
@@ -724,8 +737,25 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
         } else if (wcscmp(name, L"taskmgr-unlinked") == 0) {
             w.page_ = MainWindow::Page::App;
             w.page_app_ = 5;
-            set_installed(5, L"1.0.3", true, false);
-            set_release(5, L"1.0.3", L"1.1.0", 3800000);
+            set_installed(5, L"1.2.0", true, false);
+            set_release(5, L"1.2.0", L"1.2.1", 3800000);
+        } else if (wcscmp(name, L"explorer-linked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 6;
+            set_installed(6, L"0.1.5", true, true);
+            set_release(6, L"0.1.5", L"0.1.8", 3500000);
+            link_begin(6);
+            link_int(6, "visible", 1);
+            link_str(6, "folder_name", "Documents");
+            link_int(6, "item_count", 24);
+            link_int(6, "selected_count", 2);
+            link_str(6, "view", "Details");
+            link_int(6, "dark", 0);
+        } else if (wcscmp(name, L"explorer-unlinked") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 6;
+            set_installed(6, L"0.1.5", true, false);
+            set_release(6, L"0.1.5", L"0.1.8", 3500000);
         } else if (wcscmp(name, L"notinstalled") == 0) {
             w.page_ = MainWindow::Page::App;
             w.page_app_ = 2;
@@ -1169,7 +1199,8 @@ const ScreenCase kCases[] = {
     { L"home", L"long" },
     { L"app", L"apm-linked" },  { L"app", L"apo-linked" },   { L"app", L"monitor-linked" },
     { L"app", L"music-linked" }, { L"app", L"cleaner-linked" },
-    { L"app", L"taskmgr-linked" }, { L"app", L"taskmgr-unlinked" }, { L"app", L"notinstalled" },
+    { L"app", L"taskmgr-linked" }, { L"app", L"taskmgr-unlinked" },
+    { L"app", L"explorer-linked" }, { L"app", L"explorer-unlinked" }, { L"app", L"notinstalled" },
     { L"app", L"confirm-uninstall" }, { L"app", L"confirm-reset" }, { L"app", L"error" },
     { L"app", L"long" },
     { L"app", L"confirm-apm-reset" }, { L"app", L"apm-install-pill" },
@@ -1477,8 +1508,8 @@ void flow_home_nav()
     flow_assert(f, L"start.home", g_win->page_ == MainWindow::Page::Home, L"starts on Home");
     flow_assert(f, L"sidebar.hots", has_hot(MainWindow::Action::NavHome) && has_hot(MainWindow::Action::NavSettings) &&
                                        has_hot(MainWindow::Action::NavApp, 0) && has_hot(MainWindow::Action::NavApp, 4) &&
-                                       has_hot(MainWindow::Action::NavApp, 5),
-                L"sidebar Home + 6 app icons + Settings");
+                                       has_hot(MainWindow::Action::NavApp, 5) && has_hot(MainWindow::Action::NavApp, 6),
+                L"sidebar Home + 7 app icons + Settings");
     flow_png(f, L"01_home", L"main");
     click_hot(MainWindow::Action::CardOpen, 1, f, L"card_open_apo");
     flow_assert(f, L"card.opens_app", g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 1,
@@ -1595,14 +1626,14 @@ void flow_home_hero_install_missing()
     flow_png(f, L"01_before", L"main");
     click_hot(MainWindow::Action::HeroPrimary, 0, f, L"hero_click");
     flow_assert(f, L"batch.started", g_win->batch_active_ && g_win->batch_total_ == MainWindow::kAppCount,
-                L"batch of 6 installs");
+                L"batch of 7 installs");
     for (int n = 0; n < MainWindow::kAppCount; ++n)
         finish_job();
     flow_assert(f, L"batch.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
-                                        g_win->notice_ == L"6 apps installed.",
-                L"notice: 6 apps installed.");
+                                        g_win->notice_ == L"7 apps installed.",
+                L"notice: 7 apps installed.");
     flow_assert(f, L"batch.installed_all", g_win->installed_count() == MainWindow::kAppCount && !g_win->busy(),
-                L"all 6 installed, batch finished");
+                L"all 7 installed, batch finished");
     flow_png(f, L"02_after", L"main");
 }
 
@@ -2120,9 +2151,9 @@ void flow_app_taskmgr_replica()
 {
     const wchar_t* f = L"app_taskmgr_replica";
     flow_begin();
-    fake_install(5, L"1.0.3", true, false);
+    fake_install(5, L"1.2.0", true, false);
     sync_state();
-    set_release(5, L"1.0.3", L"1.1.0", 3800000);
+    set_release(5, L"1.2.0", L"1.2.1", 3800000);
     link_begin(5);
     link_int(5, "cpu_percent", 37);
     link_int(5, "mem_percent", 62);
@@ -2141,7 +2172,7 @@ void flow_app_taskmgr_replica()
     flow_png(f, L"01_linked_update", L"main");
     click_hot(MainWindow::Action::UpdateApp, 5, f, L"update");
     finish_job();
-    flow_assert(f, L"update.version", g_win->apps_[5].installed.version == L"1.1.0" &&
+    flow_assert(f, L"update.version", g_win->apps_[5].installed.version == L"1.2.1" &&
                                           !g_win->apps_[5].update_available &&
                                           g_win->notice_ == L"1 app updated.",
                 L"TaskMgr update finished + version refreshed");
@@ -2149,6 +2180,66 @@ void flow_app_taskmgr_replica()
     click_hot(MainWindow::Action::OpenApp, 5, f, L"open_row");
     flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1,
                 L"Open LightTaskMgr launches");
+}
+
+void flow_app_explorer_replica()
+{
+    const wchar_t* f = L"app_explorer_replica";
+    flow_begin();
+    fake_install(6, L"0.1.5", true, false, 0);
+    sync_state();
+    set_release(6, L"0.1.5", L"0.1.8", 3500000);
+    g_win->settings_.start_mode = core::StartMode::Off;
+    for (int i = 0; i < MainWindow::kAppCount; ++i)
+        g_win->settings_.app_start_mode[static_cast<size_t>(i)] = 2; // Off
+    // Fresh fake LightLink state from the live process (state only).
+    g_fake_fresh_link = true;
+    g_win->poll_links();
+    g_fake_fresh_link = false;
+    flow_assert(f, L"link.fresh_fields",
+                g_win->apps_[6].link.linked && g_win->apps_[6].installed.running &&
+                    g_win->link_str(6, "folder_name") == L"Documents" &&
+                    g_win->link_int(6, "item_count", 0) == 24 &&
+                    g_win->link_int(6, "selected_count", 0) == 2 &&
+                    g_win->link_str(6, "view") == L"Details" &&
+                    g_win->link_bool(6, "visible", false) &&
+                    !g_win->link_bool(6, "dark", false),
+                L"Explorer read-only LightLink state parsed live");
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 6, f, L"nav");
+    flow_assert(f, L"replica.hots", has_hot(MainWindow::Action::OpenApp, 6) &&
+                                         has_hot(MainWindow::Action::UpdateApp, 6),
+                L"Explorer read-only replica + Update row registered");
+    flow_assert(f, L"replica.read_only", fakes::state().link_sent.empty(),
+                L"Explorer panel sends no LightLink commands");
+    flow_png(f, L"01_linked_update", L"main");
+    click_hot(MainWindow::Action::UpdateApp, 6, f, L"update");
+    finish_job();
+    flow_assert(f, L"update.version", g_win->apps_[6].installed.version == L"0.1.8" &&
+                                          !g_win->apps_[6].update_available &&
+                                          g_win->notice_ == L"1 app updated.",
+                L"Explorer update finished + version refreshed");
+    const int before = fakes::state().launch_calls;
+    click_hot(MainWindow::Action::OpenApp, 6, f, L"open_row");
+    flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1,
+                L"Open LightExplorer launches");
+    click_hot(MainWindow::Action::AskUninstall, 6, f, L"ask_uninstall");
+    click_hot(MainWindow::Action::ConfirmUninstall, 6, f, L"confirm_uninstall");
+    finish_job();
+    flow_assert(f, L"uninstall.notice", !g_win->apps_[6].installed.installed &&
+                                            g_win->notice_ == L"LightExplorer was uninstalled.",
+                L"Explorer uninstall finished");
+    flow_png(f, L"02_unlinked_after_uninstall", L"main");
+    set_release(6, L"", L"0.1.8", 3500000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::InstallApp, 6, f, L"install");
+    finish_job();
+    flow_assert(f, L"install.notice", g_win->apps_[6].installed.installed &&
+                                          g_win->apps_[6].installed.version == L"0.1.8" &&
+                                          g_win->notice_ == L"1 app installed.",
+                L"Explorer install finished");
 }
 
 // -- Settings -----------------------------------------------------------------
@@ -2276,10 +2367,12 @@ void flow_quick_rows()
                                                    has_quick(MainWindow::Action::NavApp, 0) &&
                                                    has_quick(MainWindow::Action::NavApp, 4) &&
                                                    has_quick(MainWindow::Action::NavApp, 5) &&
+                                                   has_quick(MainWindow::Action::NavApp, 6) &&
                                                    has_quick(MainWindow::Action::PanelOpenMain),
-                L"refresh + 6 rows + footer registered");
+                L"refresh + 7 rows + footer registered");
     flow_assert(f, L"hots.actions", has_quick(MainWindow::Action::CardAction, 0) &&
-                                       has_quick(MainWindow::Action::CardAction, 4),
+                                       has_quick(MainWindow::Action::CardAction, 4) &&
+                                       has_quick(MainWindow::Action::CardAction, 6),
                 L"trailing actions registered");
     flow_png(f, L"01_quick", L"quick");
     click_quick(MainWindow::Action::NavApp, 1, f, L"row_apo");
@@ -2564,6 +2657,7 @@ void run_flow_suite()
     flow_app_cleaner_replica();
     flow_stale_link_closed_app();
     flow_app_taskmgr_replica();
+    flow_app_explorer_replica();
     flow_settings_toggles_modes();
     flow_settings_overrides();
     flow_settings_suite_update();

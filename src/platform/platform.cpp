@@ -926,6 +926,9 @@ bool request_show_window(const core::AppInfo& app, int wait_ms)
     if (suite_dev_mode()) return false;
     if (!app.key)
         return false;
+    // Read-only LightLink publishers (state only) never receive commands.
+    if (app.link_read_only)
+        return false;
     const std::string key = detail::narrow(app.key);
     // The hub just handled a click, so it can temporarily grant foreground
     // activation to the app (needed for elevated LightAPM).
@@ -1071,7 +1074,7 @@ bool app_hide_window(const core::AppInfo& app) {
 
 void app_request_show(const core::AppInfo& app) {
     if (suite_dev_mode()) return;
-    if (!app.key)
+    if (!app.key || app.link_read_only)
         return;
     AllowSetForegroundWindow(ASFW_ANY);
     const std::string key = detail::narrow(app.key);
@@ -1158,6 +1161,10 @@ static std::wstring app_exe_path(const core::AppInfo& app, const InstalledInfo& 
 int app_background_caps(const core::AppInfo& app, const InstalledInfo& info) {
     if (!suite_can_mutate()) return 0; // DEV: never read another app's exe
     if (!app.exe_name)
+        return 0;
+    // Some apps carry switch literals (e.g. --silent for a CLI toggle) but
+    // have no hidden background mode; they always open their window.
+    if (!app.background_launch)
         return 0;
     const std::string bytes = read_exe_bytes(app_exe_path(app, info));
     if (bytes.empty())

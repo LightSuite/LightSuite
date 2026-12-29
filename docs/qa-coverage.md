@@ -1,16 +1,16 @@
 # LightSuite - QA coverage inventory (derived from code)
 
 Source of truth: `src\ui\main_window.cpp`, `src\main.cpp`, `src\setup\setup.cpp`, `src\tests\render_main.cpp`, `src\tests\test_main.cpp`, `src\tests\test_lightlink.cpp`.
-Harnesses: `build\LightSuiteRender.exe --flows build\qa\flows` (26 flows, 331 assertions and 49 PNG per variant x light/dark x 96/144 = 4 variants, 0 failures) and `--render build\qa\renders` (35 cases x 4 variants = 140 PNG). Pure tests: `scripts\build.bat` -> `TEST_OK 306 checks`, `LIGHTLINK_TEST_OK 24 checks`.
+Harnesses: `build\LightSuiteRender.exe --flows build\qa\flows` (27 flows, 346 assertions and 51 PNG per variant x light/dark x 96/144 = 4 variants, 0 failures) and `--render build\qa\renders` (37 cases x 4 variants = 148 PNG). Pure tests: `scripts\build.bat` -> `TEST_OK 343 checks`, `LIGHTLINK_TEST_OK 24 checks`.
 Status: **probado** = driven by a flow assertion (real `find_hot`/`find_quick_hot`, `activate`/`quick_activate`, fake in-memory platform/LightLink state) or pure test; **falla** = known defect; **no cubrible** = windowless cannot drive it (HWND/message loop, modal tray menu, placement/capture, timers, async workers, real install/network/UAC); **pendiente** = drivable / not yet covered.
 
-Counts: 53 rows — probado 38, falla 0, no cubrible 11, pendiente 4.
+Counts: 54 rows — probado 39, falla 0, no cubrible 11, pendiente 4.
 
 ## Main window: sidebar, Home, app page
 
 | Control / surface | Code | Status | Evidence / gap |
 |---|---|---|---|
-| Sidebar Home, 6 app icons (open even when not installed), Settings pinned | `main_window.cpp:2107-2112` (hots), `2646-2690` (paint) | probado | `home_nav sidebar.hots,nav_home,nav_app_music,nav_settings,nav.app_icon` |
+| Sidebar Home, 7 app icons (open even when not installed), Settings pinned | `main_window.cpp` `rebuild_hot`/`paint_sidebar` | probado | `home_nav sidebar.hots,nav_home,nav_app_music,nav_settings,nav.app_icon`; renders `home/normal`, `settings/normal` |
 | Home hero primary: Update all / Install missing / Check now / Retry check / Working… / Checking… | `main_window.cpp:1704-1731,2291-2319` | probado | `home_hero_update_all`, `home_hero_install_missing`, `home_hero_retry_check`, `home_checking`, `home_busy_cancel`; renders `home/normal,empty,updates,checking,progress,error,long` |
 | Home hero secondary `Check` | `main_window.cpp:2121-2122,2280-2284` | probado (hot) | `home_hero_update_all.hero.secondary`, `home_checking.hero.disabled`; click starts async check (no cubrible worker) |
 | Home hero `Retry check` click | `main_window.cpp:1724-1726`, `start_check:1146` | no cubrible | async check worker needs HWND (`FLOW_NOT_COVERED home.hero_retry_click`) |
@@ -36,8 +36,9 @@ Counts: 53 rows — probado 38, falla 0, no cubrible 11, pendiente 4.
 | Monitor: Reset (+ inline confirm No/Yes -> brightness_set 50 + contrast_set 50), Brightness slider (drag value + command on release), Refresh, Open LightMonitor | `main_window.cpp:1883-1902` | probado | `app_monitor_replica` (reset.*, slider.hit/value/cmd, refresh, open_row) |
 | Music: Prev, Play/Pause, Next, Log volume switch, ReplayGain switch, Volume slider, Open LightMusic | `main_window.cpp:1903-1917` | probado | `app_music_replica` (prev, play_pause, next, log_volume, replaygain, slider.cmd, open_row) |
 | Cleaner: Analyze now, Boost (+ inline confirm No/Yes -> boost), busy disables Boost/Analyze, Open LightCleaner | `main_window.cpp:1918-1938` | probado | `app_cleaner_replica` (analyze, boost.*, busy.disabled, open_row) |
-| TaskMgr: read-only LightLink summary (CPU/memory, top process, process count, up time), Update row, Open LightTaskMgr; no commands sent | `main_window.cpp:1186-1197,2827-2871` | probado | `app_taskmgr_replica` (replica.hots, replica.read_only, update.*, open_row); renders `app/taskmgr-linked,taskmgr-unlinked` |
-| Replica visibility gating (fresh state accepted only while the app process is actually alive; installed+running) | `main_window.cpp` `poll_links` (`ok && !snap_running -> reject`), replica gates | probado | `app_stale_link_closed` (stale fresh state of dead app ignored; live state accepted); `replica.visible` / `replica.hots` asserts in all 6 replica flows; renders linked/unlinked |
+| TaskMgr: read-only LightLink summary (CPU/memory, top process, process count, up time), Update row, Open LightTaskMgr; no commands sent (catalog v1.2.1 fixtures) | `main_window.cpp` `compute_controls`/`paint_controls` TaskMgr; `catalog.cpp` | probado | `app_taskmgr_replica` (replica.hots, replica.read_only, update.*, open_row); renders `app/taskmgr-linked,taskmgr-unlinked`; `test_main` v1.2.1 asset/sidecar fixture |
+| Explorer: read-only LightLink state (Visible/Hidden badge, folder, items, selected, view, dark summary), Update row, Open LightExplorer; no commands sent | `main_window.cpp` `compute_controls`/`paint_controls`/title tag Explorer; `catalog.cpp` per-user entry | probado | `app_explorer_replica` (link.fresh_fields, replica.hots, replica.read_only, update.*, open.launch, uninstall.notice, install.notice); renders `app/explorer-linked,explorer-unlinked`; `test_main` v0.1.8 asset/sidecar/start_explorer fixture; private repo -> fake release fixtures only |
+| Replica visibility gating (fresh state accepted only while the app process is actually alive; installed+running) | `main_window.cpp` `poll_links` (`ok && !snap_running -> reject`), replica gates | probado | `app_stale_link_closed` (stale fresh state of dead app ignored; live state accepted); `replica.visible` / `replica.hots` asserts in all 7 replica flows; renders linked/unlinked |
 | LightLink state poll/freshness (4 s + live process requirement), window_visible/running detection, no commands to dead mailboxes, command send failure notice | `main_window.cpp:601-747,749-767` | probado (freshness/process gate) | `app_stale_link_closed` (stale_state_ignored, live_state_linked, no_commands_sent); file bus covered by `LIGHTLINK_TEST_OK 24`; send-failure notice still injected by flows |
 
 ## Settings
@@ -47,7 +48,7 @@ Counts: 53 rows — probado 38, falla 0, no cubrible 11, pendiente 4.
 | Start with Windows row (+ failure notice, setting kept, nothing saved) | `main_window.cpp:1551-1567,2217-2221` | probado | `settings_toggles_modes.startup.on/off`; failure: `failure_edges.startup.failure_notice` |
 | Check for updates on start row | `main_window.cpp:1561-1564` | probado | `settings_toggles_modes.toggle_checks/checks.on` |
 | Start installed apps segmented Silent / Minimized / Off (hides visible window in place; save) | `main_window.cpp:1569-1584,2223-2231` | probado | `settings_toggles_modes.mode_silent,minimized,off`; icons/terminate fallback (`apply_mode_conversion:1601-1637`) only via code — mode conversion fallback not driven (pendiente) |
-| Per-app start-mode card: Auto / Silent / Minimized / Off x 6 apps | `main_window.cpp:1586-1599,2232-2243` | probado | `settings_overrides` (app0 all 4 choices + app1/app2 Off; remaining apps' non-Off choices same segmented handler, not individually driven) |
+| Per-app start-mode card: Auto / Silent / Minimized / Off x 7 apps | `main_window.cpp` `paint_settings`/`rebuild_hot` | probado | `settings_overrides` (app0 all 4 choices + app1/app2 Off; remaining apps' non-Off choices same segmented handler, not individually driven); renders `settings/normal` |
 | Data folder `Open folder` row | `main_window.cpp:2244-2249,1804-1806` | probado | `settings_toggles_modes.open_data_folder.*` (isolated fake data dir) |
 | GitHub `Open` row | `main_window.cpp:2250-2255,1807-1809` | probado | `settings_toggles_modes.open_github.*` |
 | Settings layout/render (rows, switches, overrides) | `main_window.cpp:2994-3112` | probado | renders `settings/normal` x4 variants; flow PNGs |
@@ -57,7 +58,7 @@ Counts: 53 rows — probado 38, falla 0, no cubrible 11, pendiente 4.
 | Control / surface | Code | Status | Evidence / gap |
 |---|---|---|---|
 | Quick panel header refresh glyph (starts check) | `main_window.cpp:3372-3373,3397-3400` | probado (hot) | `quick_rows.hots.header_rows_footer`, `quick_actions.refresh.available`, hidden while busy `quick_progress.busy.hots`; click is async check (no cubrible) |
-| Quick panel 6 app rows (icon/name/status) — click opens app page | `main_window.cpp:3374-3376,3401-3407` | probado | `quick_rows row_apo.*,hots.header_rows_footer`, `quick_actions`, `quick_progress` |
+| Quick panel 7 app rows (icon/name/status) — click opens app page | `main_window.cpp` `paint_quick`/`quick_rebuild_hot` | probado | `quick_rows row_apo.*,hots.header_rows_footer`, `quick_actions`, `quick_progress`; renders `quick/normal,progress,empty` |
 | Quick panel trailing actions (Open/Update/Install/Close) | `main_window.cpp:3377-3378,3408-3419` | probado | `quick_actions open/update/install/close` (+ notices), hidden while busy `quick_progress` |
 | Quick panel optional job line (status + percent) | `main_window.cpp:3625-3631` | probado | `quick_progress` renders/PNG; `quick_rebuild_hot:3369-3371` |
 | Quick panel footer `Open LightSuite` (works while busy) | `main_window.cpp:3380,3420-3423` | probado | `quick_actions.footer.*`, `quick_progress.footer_busy.*` |
@@ -76,9 +77,9 @@ Counts: 53 rows — probado 38, falla 0, no cubrible 11, pendiente 4.
 | Install / Update job (single + batch queue, notices, version refresh, busy) | `main_window.cpp:1240-1377,1445-1522` | probado (fake job) | `home_card_actions.update.*`, `home_hero_update_all.batch.*`, `home_hero_install_missing.batch.*`, `app_install_update.*`, `quick_actions.update.*` |
 | Uninstall job / cancel download flag / failure notice verbatim / state unchanged | `main_window.cpp:1379-1430,1500-1512` | probado | `app_lifecycle`, `home_busy_cancel.cancel.flag`, `failure_edges.update.failure_notice,uninstall.failure_notice` |
 | Real release check worker (HTTP / cache) | `main_window.cpp:1146-1239` | no cubrible | `FLOW_NOT_COVERED release_check_worker`; `home_retry_click` not coverable |
-| Start-mode background auto-launch (caps scan, once per not-running spell) | `main_window.cpp:667-700` | pendiente | not driven in flows; caps parsing pure-tested (`binary_has_switch` in `TEST_OK 306`) |
-| Real install/download/UAC (checksum verify, runas setup, portable tar) | `src\platform\jobs.cpp`, `http.cpp` | no cubrible | `FLOW_NOT_COVERED real_install_download_uac`; DEV wall refuses jobs/network/launch/shell/Link |
-| DEV sandbox identity + fail-closed + walls (`suite_can_mutate`, no jobs/network/process/Run/LightLink/enumeration) | `src\core\identity.h`, `platform.cpp`, `main_window.cpp` | probado | pure tests `TEST_OK 306` (9 identity + 9 fail-closed checks); flows run tests-only fake platform |
+| Start-mode background auto-launch (caps scan, once per not-running spell) | `main_window.cpp` `poll_links`; `platform.cpp` `app_background_caps` | pendiente | not driven in flows; caps parsing pure-tested (`binary_has_switch` in `TEST_OK 343`); `background_launch=false` excludes LightExplorer even though its exe contains `--silent` (CLI toggle) |
+| Real install/download/UAC (checksum verify, runas setup, per-user asInvoker LightExplorer setup/uninstall, portable tar) | `src\platform\jobs.cpp`, `http.cpp` | no cubrible | `FLOW_NOT_COVERED real_install_download_uac`; DEV wall refuses jobs/network/launch/shell/Link; fake harness covers install/update/uninstall jobs only (private repos) |
+| DEV sandbox identity + fail-closed + walls (`suite_can_mutate`, no jobs/network/process/Run/LightLink/enumeration) | `src\core\identity.h`, `platform.cpp`, `main_window.cpp` | probado | pure tests `TEST_OK 343` (identity + fail-closed checks); flows run tests-only fake platform |
 | CLI flags `--minimized/--tray/--quick/--page=/--page .../--quit/--version/--dev`, second-instance forwarding | `src\main.cpp:68-150` | pendiente | not driven by flows; `--quick` forwarding to a running instance is a known pending plan item (`docs\pending.md`) |
 | Own installer/uninstaller UI (`LightSuite.Setup`: 3 checkboxes, Cancel, Install/Update, Uninstall + remove-data, Finish/Close) + unattended mode | `src\setup\setup.cpp:648-714` | no cubrible | not rendered/driven by harness; HWND + UAC |
 | Own setup QA sandbox (`--unattended --dir ... --no-system --no-shortcuts --no-launch`) | `src\setup\setup.cpp` | pendiente | phase-2 suite (QA skill), not in windowless harness |

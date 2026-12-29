@@ -17,6 +17,7 @@
 #include "ui_style.h"
 #include "widgets.h"
 #include "core/identity.h"
+#include "core/ui_scale.h"
 #include "platform/platform.h"
 
 namespace {
@@ -51,6 +52,13 @@ constexpr int kClientH = 640;
 constexpr int kContentX = 108; // sidebar + 24 padding
 constexpr int kContentW = 828;
 
+// Home app-card grid shared by paint_home and rebuild_hot (7 apps = 4 rows,
+// bottom stays above the status strip at y=574).
+constexpr int kHomeGridTop = 200;
+constexpr int kHomeCardW = (kContentW - 12) / 2;
+constexpr int kHomeCardH = 84;
+constexpr int kHomeCardStep = 92;
+
 // Settings page geometry shared by paint_settings and rebuild_hot.
 constexpr int kSetLeftW = 456;
 constexpr int kSetColGap = 16;
@@ -62,8 +70,8 @@ constexpr int kSetPrefRowH = 64;
 constexpr int kSetPrefsH = kSetPrefPad * 2 + 3 * kSetPrefRowH; // 220
 constexpr int kSetAppsY = kSetCardY + kSetPrefsH + 16;        // 336
 constexpr int kSetAppsPad = 12;
-constexpr int kSetAppRowH = 32;
-constexpr int kSetAppsH = kSetAppsPad * 2 + static_cast<int>(core::AppId::Count) * kSetAppRowH; // 216
+constexpr int kSetAppRowH = 28;
+constexpr int kSetAppsH = kSetAppsPad * 2 + static_cast<int>(core::AppId::Count) * kSetAppRowH; // 220
 constexpr int kSetUpdateY = kSetCardY;                        // 100
 constexpr int kSetUpdateH = 164;
 constexpr int kSetReadyY = kSetUpdateY + kSetUpdateH + 16;    // 280
@@ -85,6 +93,8 @@ constexpr int kQuickFooterH = 34;
 constexpr int kQuickBottomPad = 12;
 constexpr int kQuickJobH = 24;
 constexpr int kQuickFooterGap = 6;
+constexpr int kSplashW = 420;
+constexpr int kSplashH = 156;
 constexpr int quick_rows_bottom(int count) {
     return kQuickTop + count * kQuickRowStep - (kQuickRowStep - kQuickRowH);
 }
@@ -415,22 +425,110 @@ void MainWindow::reload_theme_fonts()
         apply_window_theme(hwnd_, theme_);
 }
 
-void MainWindow::apply_initial_layout()
+int MainWindow::outer_window_width() const
 {
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    const DWORD ex = WS_EX_APPWINDOW;
     RECT rc{ 0, 0, S(kClientW), S(kClientH) };
-    AdjustWindowRectEx(&rc, style, FALSE, ex);
-    const int win_w = rc.right - rc.left;
-    const int win_h = rc.bottom - rc.top;
+    AdjustWindowRectExForDpi(&rc, style, FALSE, WS_EX_APPWINDOW, static_cast<UINT>(monitor_dpi_));
+    return rc.right - rc.left;
+}
+
+int MainWindow::outer_window_height() const
+{
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT rc{ 0, 0, S(kClientW), S(kClientH) };
+    AdjustWindowRectExForDpi(&rc, style, FALSE, WS_EX_APPWINDOW, static_cast<UINT>(monitor_dpi_));
+    return rc.bottom - rc.top;
+}
+
+void MainWindow::apply_initial_layout()
+{
+    const int win_w = outer_window_width();
+    const int win_h = outer_window_height();
 
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int x = work.left + ((work.right - work.left) - win_w) / 2;
     int y = work.top + ((work.bottom - work.top) - win_h) / 2;
-    if (y < work.top)
-        y = work.top;
+    x = std::clamp<int>(x, work.left, std::max<int>(work.left, work.right - win_w));
+    y = std::clamp<int>(y, work.top, std::max<int>(work.top, work.bottom - win_h));
     SetWindowPos(hwnd_, nullptr, x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void MainWindow::sync_resolution_scale(int monitor_dpi, HWND anchor, const RECT* suggested, bool recenter)
+{
+    if (monitor_dpi <= 0) {
+        if (anchor && IsWindow(anchor))
+            monitor_dpi = static_cast<int>(GetDpiForWindow(anchor));
+        if (monitor_dpi <= 0)
+            monitor_dpi = static_cast<int>(GetDpiForSystem());
+    }
+    if (monitor_dpi <= 0)
+        monitor_dpi = monitor_dpi_ > 0 ? monitor_dpi_ : 96;
+
+    HMONITOR mon = nullptr;
+    if (anchor && IsWindow(anchor))
+        mon = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
+    else if (hwnd_ && IsWindow(hwnd_))
+        mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    RECT work{};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    }
+
+    monitor_dpi_ = monitor_dpi;
+    const int new_dpi = core::resolve_ui_dpi(monitor_dpi_, work.right - work.left,
+                                             work.bottom - work.top, kClientW, kClientH);
+    const bool changed = new_dpi != dpi_;
+    dpi_ = new_dpi;
+    if (changed) {
+        reload_theme_fonts();
+        rebuild_hot();
+    }
+
+    if (hwnd_ && IsWindow(hwnd_) && work.right > work.left && work.bottom > work.top) {
+        const int win_w = outer_window_width();
+        const int win_h = outer_window_height();
+        RECT cur{};
+        GetWindowRect(hwnd_, &cur);
+        int x = cur.left;
+        int y = cur.top;
+        if (suggested) {
+            x = suggested->left;
+            y = suggested->top;
+        } else if (recenter || changed) {
+            x = work.left + ((work.right - work.left) - win_w) / 2;
+            y = work.top + ((work.bottom - work.top) - win_h) / 2;
+        }
+        x = std::clamp<int>(x, work.left, std::max<int>(work.left, work.right - win_w));
+        y = std::clamp<int>(y, work.top, std::max<int>(work.top, work.bottom - win_h));
+        SetWindowPos(hwnd_, nullptr, x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    if (quick_visible_ && quick_hwnd_) {
+        if (changed)
+            hide_quick_panel();
+        else
+            show_quick_panel();
+    }
+    if (splash_hwnd_ && IsWindow(splash_hwnd_) && work.right > work.left && work.bottom > work.top) {
+        const int sw = S(kSplashW);
+        const int sh = S(kSplashH);
+        const int sx = std::clamp<int>(work.left + ((work.right - work.left) - sw) / 2, work.left,
+                                       std::max<int>(work.left, work.right - sw));
+        const int sy = std::clamp<int>(work.top + ((work.bottom - work.top) - sh) / 2, work.top,
+                                       std::max<int>(work.top, work.bottom - sh));
+        SetWindowPos(splash_hwnd_, nullptr, sx, sy, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE);
+        HRGN rgn = CreateRoundRectRgn(0, 0, sw + 1, sh + 1, S(32), S(32));
+        if (rgn)
+            SetWindowRgn(splash_hwnd_, rgn, TRUE);
+        InvalidateRect(splash_hwnd_, nullptr, FALSE);
+    }
 }
 
 HWND MainWindow::create_quick_window()
@@ -451,18 +549,20 @@ bool MainWindow::create(bool start_minimized)
     start_minimized_ = start_minimized;
     register_classes();
 
-    dpi_ = static_cast<int>(GetDpiForSystem());
-    if (dpi_ < 96)
-        dpi_ = 96;
+    monitor_dpi_ = static_cast<int>(GetDpiForSystem());
+    if (monitor_dpi_ <= 0)
+        monitor_dpi_ = 96;
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    dpi_ = core::resolve_ui_dpi(monitor_dpi_, work.right - work.left, work.bottom - work.top,
+                                kClientW, kClientH);
     fonts_ = make_suite_fonts(dpi_);
     theme_ = load_theme(0);
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const DWORD ex = WS_EX_APPWINDOW;
-    RECT rc{ 0, 0, S(kClientW), S(kClientH) };
-    AdjustWindowRectEx(&rc, style, FALSE, ex);
-    const int win_w = rc.right - rc.left;
-    const int win_h = rc.bottom - rc.top;
+    const int win_w = outer_window_width();
+    const int win_h = outer_window_height();
 
     const std::wstring main_title = window_title();
     hwnd_ = CreateWindowExW(ex, class_name(), main_title.c_str(), style, 0, 0, win_w, win_h,
@@ -1202,6 +1302,17 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
         // memory usage, top process, process count and up time, Open row
         // last. LightTaskMgr publishes state only (no commands), so no
         // mutating controls are offered here.
+        cl.h = 244;
+        const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
+        add_btn(x0, cl.top + 194, right - x0, 38, open_label.c_str(), ButtonStyle::Secondary,
+                Action::OpenApp, true, kGlyphOpen);
+        cl.btns.back().is_row = true;
+        break;
+    }
+    case core::AppId::Explorer: {
+        // Read-only replica of LightExplorer's LightLink state: folder name,
+        // items, selected count and view, Open row last. LightExplorer
+        // publishes state only (no commands), so no mutating controls here.
         cl.h = 244;
         const std::wstring open_label = L"Open " + std::wstring(core::app_at(app).name);
         add_btn(x0, cl.top + 194, right - x0, 38, open_label.c_str(), ButtonStyle::Secondary,
@@ -2400,17 +2511,17 @@ void MainWindow::rebuild_hot()
         if (has_s && s_en)
             add_hot(sl, st, sl + sw, st + sh, Action::CheckUpdates, 0);
 
-        const int grid_top = 200;
-        const int card_w = (kContentW - 12) / 2;
+        const int grid_top = kHomeGridTop;
+        const int card_w = kHomeCardW;
         for (int i = 0; i < kAppCount; ++i) {
             const int col = i % 2;
             const int row = i / 2;
             const int x = kContentX + col * (card_w + 12);
-            const int y = grid_top + row * 114;
-            add_hot(x, y, x + card_w, y + 102, Action::CardOpen, i);
+            const int y = grid_top + row * kHomeCardStep;
+            add_hot(x, y, x + card_w, y + kHomeCardH, Action::CardOpen, i);
             if (card_action_enabled(i)) {
                 const int bl = x + card_w - 16 - 82;
-                add_hot(bl, y + 14, bl + 82, y + 44, Action::CardAction, i);
+                add_hot(bl, y + 12, bl + 82, y + 42, Action::CardAction, i);
             }
         }
     } else if (page_ == Page::App) {
@@ -2900,6 +3011,51 @@ void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
             DT_LEFT | DT_END_ELLIPSIS, summary == L"Waiting for summary\u2026" ? theme_.text2 : theme_.text);
         break;
     }
+    case core::AppId::Explorer: {
+        // Read-only LightLink state card: folder name, items, selected and
+        // view. Missing fields degrade to "--".
+        pill(c, x0, top + 12, right, top + 140, 10, inner, theme_.border);
+        const std::wstring folder = lstr("folder_name");
+        txt(c, fonts_.small, L"Folder", x0 + 12, top + 24, right - 12, top + 38, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title, folder.empty() ? L"--" : folder, x0 + 12, top + 40, right - 12, top + 64,
+            DT_LEFT | DT_END_ELLIPSIS, folder.empty() ? theme_.text2 : theme_.text);
+        c.fill_rect(S(x0 + 12), S(top + 72), S(right - 12), S(top + 73), theme_.border);
+        const bool has_items = link_has(app, "item_count");
+        const bool has_sel = link_has(app, "selected_count");
+        const std::wstring view = lstr("view");
+        txt(c, fonts_.small, L"Items", x0 + 12, top + 82, x0 + 90, top + 96, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title,
+            has_items ? std::to_wstring(std::max(0, link_int(app, "item_count", 0))) : L"--",
+            x0 + 12, top + 98, x0 + 90, top + 122, DT_LEFT | DT_END_ELLIPSIS,
+            has_items ? theme_.text : theme_.text2);
+        txt(c, fonts_.small, L"Selected", x0 + 98, top + 82, x0 + 186, top + 96, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title,
+            has_sel ? std::to_wstring(std::max(0, link_int(app, "selected_count", 0))) : L"--",
+            x0 + 98, top + 98, x0 + 186, top + 122, DT_LEFT | DT_END_ELLIPSIS,
+            has_sel ? theme_.text : theme_.text2);
+        txt(c, fonts_.small, L"View", x0 + 194, top + 82, right - 12, top + 96, DT_LEFT, theme_.text2);
+        txt(c, fonts_.card_title, view.empty() ? L"--" : view, x0 + 194, top + 98, right - 12, top + 122,
+            DT_LEFT | DT_END_ELLIPSIS, view.empty() ? theme_.text2 : theme_.text);
+        pill(c, x0, top + 148, right, top + 186, 10, inner, theme_.border);
+        std::wstring summary;
+        if (has_items)
+            summary = std::to_wstring(std::max(0, link_int(app, "item_count", 0))) + L" items";
+        if (has_sel) {
+            if (!summary.empty())
+                summary += L" \u00B7 ";
+            summary += std::to_wstring(std::max(0, link_int(app, "selected_count", 0))) + L" selected";
+        }
+        if (link_has(app, "dark") && link_bool(app, "dark", false)) {
+            if (!summary.empty())
+                summary += L" \u00B7 ";
+            summary += L"Dark";
+        }
+        if (summary.empty())
+            summary = L"Waiting for summary\u2026";
+        txt(c, fonts_.body, summary, x0 + 12, top + 154, right - 12, top + 180,
+            DT_LEFT | DT_END_ELLIPSIS, summary == L"Waiting for summary\u2026" ? theme_.text2 : theme_.text);
+        break;
+    }
     default:
         break;
     }
@@ -2987,7 +3143,8 @@ void MainWindow::paint_sidebar(Canvas& c)
 {
     icons_.draw(c, AppIcons::kSuite, S(29), S(20), S(26), true);
 
-    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner", L"TaskMgr" };
+    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner", L"TaskMgr",
+                                                L"Explorer" };
 
     paint_sidebar_item(c, 6, 64, 78, 118, -1, L"Home", 0, page_ == Page::Home,
                        hover_ == Key{ Action::NavHome, 0 });
@@ -3057,30 +3214,30 @@ void MainWindow::paint_home(Canvas& c)
     if (has_s)
         draw_button(c, sl, st, sw, sh, L"Check", ButtonStyle::Secondary, Key{ Action::CheckUpdates, 0 }, !s_en);
 
-    // App cards
-    const int grid_top = 200;
-    const int card_w = (cw - 12) / 2;
-    const int card_h = 102;
+    // App cards (compact grid: 7 apps = 4 rows above the status strip)
+    const int grid_top = kHomeGridTop;
+    const int card_w = kHomeCardW;
+    const int card_h = kHomeCardH;
     for (int i = 0; i < kAppCount; ++i) {
         const core::AppInfo& info = core::app_at(i);
         const AppState& st = apps_[i];
         const int col = i % 2;
         const int row = i / 2;
         const int x = cx + col * (card_w + 12);
-        const int y = grid_top + row * 114;
+        const int y = grid_top + row * kHomeCardStep;
         const bool installed = st.installed.installed;
         const bool card_hover = hover_ == Key{ Action::CardOpen, i };
 
         pill(c, x, y, x + card_w, y + card_h, 13, card_hover ? style_hover_card(theme_) : theme_.card,
              card_hover ? blend_color(theme_.border, theme_.accent, 0.35) : theme_.border);
-        icons_.draw(c, AppIcons::app_resource(i), S(x + 16), S(y + 28), S(38), installed);
+        icons_.draw(c, AppIcons::app_resource(i), S(x + 16), S(y + 23), S(38), installed);
 
         const int tx = x + 66;
         const int btn_l = x + card_w - 16 - 82;
-        const int btn_t = y + 14;
+        const int btn_t = y + 12;
         const int text_r = btn_l - 10;
 
-        txt(c, fonts_.card_title, info.name, tx, y + 15, text_r, y + 33, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        txt(c, fonts_.card_title, info.name, tx, y + 10, text_r, y + 28, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
 
         std::wstring status;
         if (installed) {
@@ -3096,12 +3253,12 @@ void MainWindow::paint_home(Canvas& c)
         }
         const COLORREF status_color = st.update_available ? theme_.accent : theme_.text2;
         if (st.installed.running) {
-            draw_status_dot(c, tx, y + 42, theme_.good);
-            txt(c, fonts_.small, status, tx + 11, y + 35, text_r, y + 49, DT_LEFT | DT_END_ELLIPSIS, status_color);
+            draw_status_dot(c, tx, y + 37, theme_.good);
+            txt(c, fonts_.small, status, tx + 11, y + 30, text_r, y + 44, DT_LEFT | DT_END_ELLIPSIS, status_color);
         } else {
-            txt(c, fonts_.small, status, tx, y + 35, text_r, y + 49, DT_LEFT | DT_END_ELLIPSIS, status_color);
+            txt(c, fonts_.small, status, tx, y + 30, text_r, y + 44, DT_LEFT | DT_END_ELLIPSIS, status_color);
         }
-        txt(c, fonts_.small, info.tagline, tx, y + 62, x + card_w - 16, y + 78, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        txt(c, fonts_.small, info.tagline, tx, y + 56, x + card_w - 16, y + 72, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
 
         const bool enabled = card_action_enabled(i);
         const bool window_open = installed && st.window_visible;
@@ -3157,6 +3314,10 @@ void MainWindow::paint_app_page(Canvas& c)
             const bool paused = link_bool(app, "paused", false);
             tag = playing ? L"Playing" : (paused ? L"Paused" : L"Stopped");
             tag_fg = tag == L"Playing" ? theme_.good : (paused ? theme_.warn : theme_.text2);
+        } else if (app == static_cast<int>(core::AppId::Explorer)) {
+            const bool visible = link_bool(app, "visible", false);
+            tag = visible ? L"Visible" : L"Hidden";
+            tag_fg = visible ? theme_.good : theme_.text2;
         }
         if (!tag.empty()) {
             const int title_w = text_w(fonts_.app_title, info.name);
@@ -4015,6 +4176,9 @@ LRESULT MainWindow::quick_proc(UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         break;
+    case WM_DPICHANGED:
+        sync_resolution_scale(static_cast<int>(HIWORD(wp)), quick_hwnd_, nullptr, false);
+        return 0;
     case WM_CLOSE:
         hide_quick_panel();
         return 0;
@@ -4126,10 +4290,8 @@ void MainWindow::show_startup_splash()
 {
     if (!hwnd_)
         return;
-    static const int kW = 420;
-    static const int kH = 156;
-    const int sw = S(kW);
-    const int sh = S(kH);
+    const int sw = S(kSplashW);
+    const int sh = S(kSplashH);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const int x = work.left + ((work.right - work.left) - sw) / 2;
@@ -4244,7 +4406,8 @@ void MainWindow::paint_splash(HDC dc, int w, int h, const RECT* dirty)
     txt(c, fonts_.small, L"Starting your apps in the background\u2026", 66, 37, W - 20, 53, DT_LEFT,
         theme_.text2);
 
-    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner", L"TaskMgr" };
+    static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner", L"TaskMgr",
+                                                L"Explorer" };
     const int inner = blend_color(theme_.card, theme_.bg, 0.45);
     int total = 0;
     int done = 0;
@@ -4255,7 +4418,7 @@ void MainWindow::paint_splash(HDC dc, int w, int h, const RECT* dirty)
                 ++done;
         }
     }
-    const int cell_w = 72;
+    const int cell_w = total > 0 ? std::min(72, (W - 32) / total) : 72;
     int cx = (W - total * cell_w) / 2;
     for (int i = 0; i < kAppCount; ++i) {
         if (!splash_apps_[static_cast<size_t>(i)])
@@ -4301,6 +4464,9 @@ LRESULT MainWindow::splash_proc(UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN:
         finish_startup_splash();
         return 0;
+    case WM_DPICHANGED:
+        sync_resolution_scale(static_cast<int>(HIWORD(wp)), splash_hwnd_, nullptr, false);
+        return 0;
     case WM_CLOSE:
         finish_startup_splash();
         return 0;
@@ -4337,23 +4503,18 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return 0;
-    case WM_DPICHANGED: {
-        dpi_ = static_cast<int>(HIWORD(wp));
-        if (dpi_ < 96)
-            dpi_ = 96;
-        fonts_ = make_suite_fonts(dpi_);
-        reload_theme_fonts();
-        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
-        SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
-                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
-        rebuild_hot();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        if (quick_visible_)
-            hide_quick_panel();
+    case WM_DPICHANGED:
+        sync_resolution_scale(static_cast<int>(HIWORD(wp)), hwnd_,
+                              reinterpret_cast<const RECT*>(lp), false);
         return 0;
-    }
+    case WM_DISPLAYCHANGE:
+        sync_resolution_scale(0, hwnd_, nullptr, false);
+        return 0;
     case WM_SETTINGCHANGE:
-        if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+        if (wp == SPI_SETWORKAREA ||
+            (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"WorkArea") == 0)) {
+            sync_resolution_scale(0, hwnd_, nullptr, false);
+        } else if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
             reload_theme_fonts();
             rebuild_hot();
             InvalidateRect(hwnd_, nullptr, FALSE);

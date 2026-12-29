@@ -3,6 +3,10 @@
 Open items (not verified in repo):
 
 - E2E download + checksum + elevated setup install on a fresh/post-uninstall machine.
+- Live GitHub release checks for LightTaskMgr (v1.2.1) and LightExplorer (v0.1.8): both repos are
+  currently private, so only fake release/update/install/uninstall fixtures run in the harness.
+- E2E LightExplorer per-user asInvoker install (`--silent --no-launch`), HKCU detection, retained
+  setup uninstaller path and portable zip install/uninstall (folder, ON/OFF shortcuts, HKCU entry).
 - LightMonitor portable-zip install/update/uninstall (folder, shortcuts, Run entries).
 - `Install missing` / `Update all` batches with real releases, including UAC-cancel and checksum-mismatch.
 - Quick panel actions (`Open`/`Install`/`Update`, refresh, row click) against the live tray.

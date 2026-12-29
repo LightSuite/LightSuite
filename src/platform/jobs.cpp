@@ -92,7 +92,49 @@ void remove_app_shortcuts(const core::AppInfo& app) {
     std::wstring desktop = detail::desktop_dir();
     if (!desktop.empty()) detail::remove_shortcut(join_path(desktop, name));
     std::wstring programs = detail::start_menu_programs_dir();
-    if (!programs.empty()) detail::remove_shortcut(join_path(programs, name));
+    if (!programs.empty()) {
+        detail::remove_shortcut(join_path(programs, name));
+        // LightExplorer setup also creates ON/OFF Start Menu shortcuts.
+        if (app.key && std::wstring(app.key) == L"explorer") {
+            detail::remove_shortcut(join_path(programs, L"LightExplorer (ON).lnk"));
+            detail::remove_shortcut(join_path(programs, L"LightExplorer (OFF).lnk"));
+        }
+    }
+}
+
+// Runs exe unelevated (hidden window, no UAC), waits for it to exit and
+// stores its exit code. Used by per-user asInvoker setups/uninstallers.
+LaunchFailure run_user_and_wait(const std::wstring& exe, const std::wstring& params,
+                                const std::wstring& working_dir,
+                                const std::wstring& error_prefix, std::wstring& error,
+                                DWORD& exit_code) {
+    error.clear();
+    exit_code = 0;
+    std::wstring command = L"\"" + exe + L"\"";
+    if (!params.empty())
+        command += L" " + params;
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(L'\0');
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(exe.c_str(), buffer.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, working_dir.empty() ? nullptr : working_dir.c_str(), &si,
+                        &pi)) {
+        error = error_prefix + L": " + detail::format_win32_error(GetLastError()) + L".";
+        return LaunchFailure::Other;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    if (!GetExitCodeProcess(pi.hProcess, &code)) code = 1;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    exit_code = code;
+    return LaunchFailure::None;
 }
 
 void remove_run_entries_containing(const std::wstring& needle) {
@@ -276,12 +318,16 @@ bool install_self_portable(const std::wstring& download_path, const JobCallbacks
 bool install_setup(const core::AppInfo& app, const std::wstring& download_path,
                    const JobCallbacks& callbacks, JobResult& result) {
     report(callbacks, L"Installing " + std::wstring(app.name ? app.name : L""), -1);
+    if (app.per_user)
+        terminate_app(app); // per-user setup cannot overwrite a running exe
     std::wstring params = app.setup_args ? app.setup_args : L"";
     std::wstring error;
     DWORD exit_code = 0;
-    LaunchFailure failure = run_elevated_and_wait(
-        download_path, params, parent_path(download_path), L"Could not start setup", error,
-        exit_code);
+    LaunchFailure failure = app.per_user
+        ? run_user_and_wait(download_path, params, parent_path(download_path),
+                            L"Could not start setup", error, exit_code)
+        : run_elevated_and_wait(download_path, params, parent_path(download_path),
+                                L"Could not start setup", error, exit_code);
     if (failure == LaunchFailure::Cancelled) {
         result.message = L"Elevation was canceled.";
         delete_file_quiet(download_path);
@@ -292,12 +338,16 @@ bool install_setup(const core::AppInfo& app, const std::wstring& download_path,
         delete_file_quiet(download_path);
         return false;
     }
-    delete_file_quiet(download_path);
     if (exit_code == 0) {
+        // Per-user setups record their own path as the uninstaller, so the
+        // verified setup stays in the suite downloads folder for uninstall.
+        if (!app.per_user)
+            delete_file_quiet(download_path);
         result.ok = true;
         result.message.clear();
         return true;
     }
+    delete_file_quiet(download_path);
     result.message = L"Setup failed (exit code " + std::to_wstring(exit_code) + L").";
     return false;
 }
@@ -439,11 +489,28 @@ JobResult uninstall_setup(const core::AppInfo& app, const InstalledInfo& info,
     std::wstring dir = parent_path(exe);
     if (!dir.empty() && !dir_exists(dir)) dir = info.install_dir;
 
+    if (app.per_user && !file_exists(exe)) {
+        // The recorded setup moved away: try the per-user uninstall args on
+        // the installed folder's uninstaller/exe location before failing.
+        std::wstring dir_exe = join_path(info.install_dir, L"Uninstall.exe");
+        if (!dir_exe.empty() && file_exists(dir_exe)) {
+            exe = dir_exe;
+            args = detail::trim(app.uninstall_args ? app.uninstall_args : L"");
+        } else {
+            result.message = L"The uninstaller was not found. Reinstall the app and try again.";
+            return result;
+        }
+    }
+
+    if (app.per_user)
+        terminate_app(app); // per-user uninstaller deletes the exe in place
     std::wstring error;
     DWORD exit_code = 0;
-    LaunchFailure failure =
-        run_elevated_and_wait(exe, args, dir, L"Could not start the uninstaller", error,
-                              exit_code);
+    LaunchFailure failure = app.per_user
+        ? run_user_and_wait(exe, args, dir, L"Could not start the uninstaller", error,
+                            exit_code)
+        : run_elevated_and_wait(exe, args, dir, L"Could not start the uninstaller", error,
+                                exit_code);
     if (failure == LaunchFailure::Cancelled) {
         result.message = L"Elevation was canceled.";
         return result;

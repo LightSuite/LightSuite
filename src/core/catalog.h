@@ -7,7 +7,7 @@
 // JSON parsing and asset selection, plus settings (de)serialization.
 namespace core {
 
-enum class AppId { Apm = 0, Apo, Monitor, Music, Cleaner, TaskMgr, Count };
+enum class AppId { Apm = 0, Apo, Monitor, Music, Cleaner, TaskMgr, Explorer, Count };
 
 struct AppInfo {
     AppId id;
@@ -23,6 +23,9 @@ struct AppInfo {
     const wchar_t* setup_args;       // silent flags passed to the setup exe
     const wchar_t* uninstall_args;   // fallback flags after --uninstall
     const wchar_t* launch_args;      // extra flags for a normal launch ("" or "--window")
+    bool per_user = false;           // per-user asInvoker setup/uninstall (no UAC)
+    bool background_launch = true;   // exe can start hidden in background (tray/silent)
+    bool link_read_only = false;     // publishes LightLink state only (no commands)
 };
 
 const AppInfo& app_info(AppId id);
@@ -84,7 +87,7 @@ struct Settings {
     // Per-app start-mode override indexed by AppId (same StartMode values);
     // -1 follows the global start_mode. Set from the app page, e.g. to keep
     // one app (LightMusic) off while the rest follow the global mode.
-    int app_start_mode[static_cast<size_t>(AppId::Count)] = { -1, -1, -1, -1, -1, -1 };
+    int app_start_mode[static_cast<size_t>(AppId::Count)] = { -1, -1, -1, -1, -1, -1, -1 };
 };
 
 // The mode that actually applies to an app: its per-app override when set,
