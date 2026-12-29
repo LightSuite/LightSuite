@@ -30,7 +30,7 @@ public:
     AppIcons(const AppIcons&) = delete;
     AppIcons& operator=(const AppIcons&) = delete;
 
-    // Resource ids: 101 suite icon, 201..207 apps in core::AppId order.
+    // Resource ids: 101 suite icon, 201..208 apps in core::AppId order.
     static constexpr int kSuite = 101;
     static int app_resource(int app_index) { return 201 + app_index; }
 

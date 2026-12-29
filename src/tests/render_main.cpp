@@ -542,6 +542,7 @@ void reset_state()
     w.settings_.app_start_mode[4] = -1; // Auto
     w.settings_.app_start_mode[5] = -1; // Auto
     w.settings_.app_start_mode[6] = -1; // Auto
+    w.settings_.app_start_mode[7] = -1; // Auto
     w.splash_apps_.fill(false);
     w.startup_wait_.fill(false);
     w.hover_ = MainWindow::Key{};
@@ -593,6 +594,7 @@ void base_mixed()
     set_release(4, L"", L"0.4.0", 2900000);
     set_release(5, L"", L"1.2.1", 3800000);
     set_release(6, L"", L"0.1.8", 3500000);
+    set_release(7, L"", L"0.2.1", 4300000);
 }
 
 bool apply_case(const wchar_t* screen, const wchar_t* name)
@@ -756,6 +758,11 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
             w.page_app_ = 6;
             set_installed(6, L"0.1.5", true, false);
             set_release(6, L"0.1.5", L"0.1.8", 3500000);
+        } else if (wcscmp(name, L"compressor") == 0) {
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 7;
+            set_installed(7, L"0.2.1", true, false);
+            set_release(7, L"0.2.1", L"0.2.1", 4300000);
         } else if (wcscmp(name, L"notinstalled") == 0) {
             w.page_ = MainWindow::Page::App;
             w.page_app_ = 2;
@@ -950,7 +957,7 @@ int screen_h(const wchar_t* screen)
     }
     if (wcscmp(screen, L"splash") == 0)
         return g_win->S(156);
-    return g_win->S(640);
+    return g_win->S(kClientH);
 }
 
 void paint_screen(HDC dc, const wchar_t* screen, int w, int h)
@@ -1200,7 +1207,8 @@ const ScreenCase kCases[] = {
     { L"app", L"apm-linked" },  { L"app", L"apo-linked" },   { L"app", L"monitor-linked" },
     { L"app", L"music-linked" }, { L"app", L"cleaner-linked" },
     { L"app", L"taskmgr-linked" }, { L"app", L"taskmgr-unlinked" },
-    { L"app", L"explorer-linked" }, { L"app", L"explorer-unlinked" }, { L"app", L"notinstalled" },
+    { L"app", L"explorer-linked" }, { L"app", L"explorer-unlinked" }, { L"app", L"compressor" },
+    { L"app", L"notinstalled" },
     { L"app", L"confirm-uninstall" }, { L"app", L"confirm-reset" }, { L"app", L"error" },
     { L"app", L"long" },
     { L"app", L"confirm-apm-reset" }, { L"app", L"apm-install-pill" },
@@ -1508,8 +1516,15 @@ void flow_home_nav()
     flow_assert(f, L"start.home", g_win->page_ == MainWindow::Page::Home, L"starts on Home");
     flow_assert(f, L"sidebar.hots", has_hot(MainWindow::Action::NavHome) && has_hot(MainWindow::Action::NavSettings) &&
                                        has_hot(MainWindow::Action::NavApp, 0) && has_hot(MainWindow::Action::NavApp, 4) &&
-                                       has_hot(MainWindow::Action::NavApp, 5) && has_hot(MainWindow::Action::NavApp, 6),
-                L"sidebar Home + 7 app icons + Settings");
+                                       has_hot(MainWindow::Action::NavApp, 5) && has_hot(MainWindow::Action::NavApp, 6) &&
+                                       has_hot(MainWindow::Action::NavApp, 7),
+                L"sidebar Home + 8 app icons + Settings");
+    const HotRect last_sidebar = find_hot_rect(MainWindow::Action::NavApp, 7);
+    const HotRect settings_sidebar = find_hot_rect(MainWindow::Action::NavSettings, 0);
+    flow_assert(f, L"sidebar.extended", last_sidebar.found && settings_sidebar.found &&
+                                           last_sidebar.r.bottom <= settings_sidebar.r.top &&
+                                           settings_sidebar.r.bottom <= kClientH,
+                L"8 app icons fit above Settings inside the taller client height");
     flow_png(f, L"01_home", L"main");
     click_hot(MainWindow::Action::CardOpen, 1, f, L"card_open_apo");
     flow_assert(f, L"card.opens_app", g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 1,
@@ -1626,14 +1641,14 @@ void flow_home_hero_install_missing()
     flow_png(f, L"01_before", L"main");
     click_hot(MainWindow::Action::HeroPrimary, 0, f, L"hero_click");
     flow_assert(f, L"batch.started", g_win->batch_active_ && g_win->batch_total_ == MainWindow::kAppCount,
-                L"batch of 7 installs");
+                L"batch of 8 installs");
     for (int n = 0; n < MainWindow::kAppCount; ++n)
         finish_job();
     flow_assert(f, L"batch.notice", g_win->notice_visible_ && !g_win->notice_error_ &&
-                                        g_win->notice_ == L"7 apps installed.",
-                L"notice: 7 apps installed.");
+                                        g_win->notice_ == L"8 apps installed.",
+                L"notice: 8 apps installed.");
     flow_assert(f, L"batch.installed_all", g_win->installed_count() == MainWindow::kAppCount && !g_win->busy(),
-                L"all 7 installed, batch finished");
+                L"all 8 installed, batch finished");
     flow_png(f, L"02_after", L"main");
 }
 
@@ -2244,6 +2259,59 @@ void flow_app_explorer_replica()
 
 // -- Settings -----------------------------------------------------------------
 
+void flow_app_compressor_lifecycle()
+{
+    const wchar_t* f = L"app_compressor_lifecycle";
+    flow_begin();
+    fake_install(7, L"0.2.0", true, false);
+    sync_state();
+    set_release(7, L"0.2.0", L"0.2.1", 4300000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::NavApp, 7, f, L"nav");
+    flow_assert(f, L"page.compressor",
+                g_win->page_ == MainWindow::Page::App && g_win->page_app_ == 7,
+                L"sidebar Compressor opens LightCompressor page");
+    flow_assert(f, L"entry.hots",
+                has_hot(MainWindow::Action::OpenApp, 7) &&
+                    has_hot(MainWindow::Action::UpdateApp, 7) &&
+                    has_hot(MainWindow::Action::AskUninstall, 7),
+                L"LightCompressor Open + Update row + Uninstall registered");
+    flow_assert(f, L"entry.read_only", fakes::state().link_sent.empty(),
+                L"LightCompressor page sends no LightLink commands");
+    flow_png(f, L"01_installed_update", L"main");
+    click_hot(MainWindow::Action::UpdateApp, 7, f, L"update");
+    finish_job();
+    flow_assert(f, L"update.version",
+                g_win->apps_[7].installed.version == L"0.2.1" &&
+                    !g_win->apps_[7].update_available &&
+                    g_win->notice_ == L"1 app updated.",
+                L"LightCompressor update finished + version refreshed");
+    const int before = fakes::state().launch_calls;
+    click_hot(MainWindow::Action::OpenApp, 7, f, L"open_row");
+    flow_assert(f, L"open.launch", fakes::state().launch_calls == before + 1,
+                L"Open LightCompressor launches");
+    click_hot(MainWindow::Action::AskUninstall, 7, f, L"ask_uninstall");
+    click_hot(MainWindow::Action::ConfirmUninstall, 7, f, L"confirm_uninstall");
+    finish_job();
+    flow_assert(f, L"uninstall.notice",
+                !g_win->apps_[7].installed.installed &&
+                    g_win->notice_ == L"LightCompressor was uninstalled.",
+                L"LightCompressor uninstall finished");
+    set_release(7, L"", L"0.2.1", 4300000);
+    g_win->recompute_update_flags();
+    g_win->rebuild_hot();
+    click_hot(MainWindow::Action::InstallApp, 7, f, L"install");
+    finish_job();
+    flow_assert(f, L"install.notice",
+                g_win->apps_[7].installed.installed &&
+                    g_win->apps_[7].installed.version == L"0.2.1" &&
+                    g_win->notice_ == L"1 app installed.",
+                L"LightCompressor install finished");
+}
+
+// -- Settings -----------------------------------------------------------------
+
 void flow_settings_toggles_modes()
 {
     const wchar_t* f = L"settings_toggles_modes";
@@ -2368,11 +2436,13 @@ void flow_quick_rows()
                                                    has_quick(MainWindow::Action::NavApp, 4) &&
                                                    has_quick(MainWindow::Action::NavApp, 5) &&
                                                    has_quick(MainWindow::Action::NavApp, 6) &&
+                                                   has_quick(MainWindow::Action::NavApp, 7) &&
                                                    has_quick(MainWindow::Action::PanelOpenMain),
-                L"refresh + 7 rows + footer registered");
+                L"refresh + 8 rows + footer registered");
     flow_assert(f, L"hots.actions", has_quick(MainWindow::Action::CardAction, 0) &&
                                        has_quick(MainWindow::Action::CardAction, 4) &&
-                                       has_quick(MainWindow::Action::CardAction, 6),
+                                       has_quick(MainWindow::Action::CardAction, 6) &&
+                                       has_quick(MainWindow::Action::CardAction, 7),
                 L"trailing actions registered");
     flow_png(f, L"01_quick", L"quick");
     click_quick(MainWindow::Action::NavApp, 1, f, L"row_apo");
@@ -2658,6 +2728,7 @@ void run_flow_suite()
     flow_stale_link_closed_app();
     flow_app_taskmgr_replica();
     flow_app_explorer_replica();
+    flow_app_compressor_lifecycle();
     flow_settings_toggles_modes();
     flow_settings_overrides();
     flow_settings_suite_update();

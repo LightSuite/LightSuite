@@ -48,12 +48,21 @@ constexpr wchar_t kGlyphDisplay[] = L"\uE7F4";
 
 constexpr int kSidebarW = 84;
 constexpr int kClientW = 960;
-constexpr int kClientH = 640;
+constexpr int kSidebarItemH = 54;
+constexpr int kSidebarItemStep = 58;
+constexpr int kSidebarAppTop = 136;
+constexpr int kSidebarSettingsGap = 30;
+constexpr int kSidebarSettingsTop =
+    kSidebarAppTop + static_cast<int>(core::AppId::Count) * kSidebarItemStep + kSidebarSettingsGap;
+constexpr int kSidebarSettingsBottom = kSidebarSettingsTop + kSidebarItemH;
+constexpr int kClientH = 698; // fits every sidebar app plus Settings
+constexpr int kStripTop = kClientH - 66;
+constexpr int kStripH = 44;
 constexpr int kContentX = 108; // sidebar + 24 padding
 constexpr int kContentW = 828;
 
-// Home app-card grid shared by paint_home and rebuild_hot (7 apps = 4 rows,
-// bottom stays above the status strip at y=574).
+// Home app-card grid shared by paint_home and rebuild_hot (8 apps = 4 rows,
+// bottom stays above the status strip at y=kStripTop).
 constexpr int kHomeGridTop = 200;
 constexpr int kHomeCardW = (kContentW - 12) / 2;
 constexpr int kHomeCardH = 84;
@@ -71,7 +80,7 @@ constexpr int kSetPrefsH = kSetPrefPad * 2 + 3 * kSetPrefRowH; // 220
 constexpr int kSetAppsY = kSetCardY + kSetPrefsH + 16;        // 336
 constexpr int kSetAppsPad = 12;
 constexpr int kSetAppRowH = 28;
-constexpr int kSetAppsH = kSetAppsPad * 2 + static_cast<int>(core::AppId::Count) * kSetAppRowH; // 220
+constexpr int kSetAppsH = kSetAppsPad * 2 + static_cast<int>(core::AppId::Count) * kSetAppRowH; // 248
 constexpr int kSetUpdateY = kSetCardY;                        // 100
 constexpr int kSetUpdateH = 164;
 constexpr int kSetReadyY = kSetUpdateY + kSetUpdateH + 16;    // 280
@@ -2496,10 +2505,10 @@ void MainWindow::rebuild_hot()
     }
     add_hot(6, 64, 78, 118, Action::NavHome, 0);
     for (int i = 0; i < kAppCount; ++i) {
-        const int y = 136 + i * 58;
-        add_hot(6, y, 78, y + 54, Action::NavApp, i);
+        const int y = kSidebarAppTop + i * kSidebarItemStep;
+        add_hot(6, y, 78, y + kSidebarItemH, Action::NavApp, i);
     }
-    add_hot(6, 572, 78, 626, Action::NavSettings, 0);
+    add_hot(6, kSidebarSettingsTop, 78, kSidebarSettingsBottom, Action::NavSettings, 0);
 
     if (page_ == Page::Home) {
         int pl = 0, pt = 0, pw = 0, ph = 0, sl = 0, st = 0, sw = 0, sh = 0;
@@ -2659,7 +2668,7 @@ void MainWindow::rebuild_hot()
     if (job_active_ && job_type_ == JobType::Install && job_percent_ >= 0 && !job_cancel_.load()) {
         const int bw = 70;
         const int bl = kContentX + kContentW - 16 - bw;
-        add_hot(bl, 574 + 8, bl + bw, 574 + 36, Action::CancelJob, 0);
+        add_hot(bl, kStripTop + 8, bl + bw, kStripTop + 36, Action::CancelJob, 0);
     }
 }
 
@@ -3143,18 +3152,18 @@ void MainWindow::paint_sidebar(Canvas& c)
     icons_.draw(c, AppIcons::kSuite, S(29), S(20), S(26), true);
 
     static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner", L"TaskMgr",
-                                                L"Explorer" };
+                                                L"Explorer", L"Compressor" };
 
     paint_sidebar_item(c, 6, 64, 78, 118, -1, L"Home", 0, page_ == Page::Home,
                        hover_ == Key{ Action::NavHome, 0 });
     c.fill_rect(S(26), S(126), S(58), S(127), theme_.border);
     for (int i = 0; i < kAppCount; ++i) {
-        const int y = 136 + i * 58;
-        paint_sidebar_item(c, 6, y, 78, y + 54, i, kShort[i], -1,
+        const int y = kSidebarAppTop + i * kSidebarItemStep;
+        paint_sidebar_item(c, 6, y, 78, y + kSidebarItemH, i, kShort[i], -1,
                            page_ == Page::App && page_app_ == i, hover_ == Key{ Action::NavApp, i });
     }
-    paint_sidebar_item(c, 6, 572, 78, 626, -1, L"Settings", 1, page_ == Page::Settings,
-                       hover_ == Key{ Action::NavSettings, 0 });
+    paint_sidebar_item(c, 6, kSidebarSettingsTop, 78, kSidebarSettingsBottom, -1, L"Settings", 1,
+                       page_ == Page::Settings, hover_ == Key{ Action::NavSettings, 0 });
 }
 
 void MainWindow::paint_sidebar_item(Canvas& c, int l, int t, int r, int b, int app, const wchar_t* label,
@@ -3213,7 +3222,7 @@ void MainWindow::paint_home(Canvas& c)
     if (has_s)
         draw_button(c, sl, st, sw, sh, L"Check", ButtonStyle::Secondary, Key{ Action::CheckUpdates, 0 }, !s_en);
 
-    // App cards (compact grid: 7 apps = 4 rows above the status strip)
+    // App cards (compact grid: 8 apps = 4 rows above the status strip)
     const int grid_top = kHomeGridTop;
     const int card_w = kHomeCardW;
     const int card_h = kHomeCardH;
@@ -3749,8 +3758,8 @@ void MainWindow::paint_strip(Canvas& c)
 {
     const int cx = kContentX;
     const int cw = kContentW;
-    const int top = 574;
-    const int h = 44;
+    const int top = kStripTop;
+    const int h = kStripH;
     const bool working = job_active_ || batch_active_;
     if (!working && !notice_visible_)
         return;
@@ -4406,7 +4415,7 @@ void MainWindow::paint_splash(HDC dc, int w, int h, const RECT* dirty)
         theme_.text2);
 
     static const wchar_t* kShort[kAppCount] = { L"APM", L"APO", L"Monitor", L"Music", L"Cleaner", L"TaskMgr",
-                                                L"Explorer" };
+                                                L"Explorer", L"Compressor" };
     const int inner = blend_color(theme_.card, theme_.bg, 0.45);
     int total = 0;
     int done = 0;
@@ -4651,7 +4660,7 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         if (wp == 1) {
             clear_notice();
             // Notice lives only in the bottom strip: repaint just that band.
-            RECT strip{ S(kContentX), S(574), S(kContentX + kContentW), S(574 + 44) };
+            RECT strip{ S(kContentX), S(kStripTop), S(kContentX + kContentW), S(kStripTop + kStripH) };
             InvalidateRect(hwnd_, &strip, FALSE);
             return 0;
         }

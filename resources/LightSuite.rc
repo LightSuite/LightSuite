@@ -9,6 +9,7 @@
 205 ICON "icons\\lightcleaner.ico"
 206 ICON "icons\\lighttaskmgr.ico"
 207 ICON "icons\\lightexplorer.ico"
+208 ICON "icons\\lightcompressor.ico"
 
 1 24 "app.manifest"
 

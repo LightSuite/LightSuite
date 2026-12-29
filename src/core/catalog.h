@@ -7,7 +7,7 @@
 // JSON parsing and asset selection, plus settings (de)serialization.
 namespace core {
 
-enum class AppId { Apm = 0, Apo, Monitor, Music, Cleaner, TaskMgr, Explorer, Count };
+enum class AppId { Apm = 0, Apo, Monitor, Music, Cleaner, TaskMgr, Explorer, Compressor, Count };
 
 struct AppInfo {
     AppId id;
@@ -87,7 +87,7 @@ struct Settings {
     // Per-app start-mode override indexed by AppId (same StartMode values);
     // -1 follows the global start_mode. Set from the app page, e.g. to keep
     // one app (LightMusic) off while the rest follow the global mode.
-    int app_start_mode[static_cast<size_t>(AppId::Count)] = { -1, -1, -1, -1, -1, -1, -1 };
+    int app_start_mode[static_cast<size_t>(AppId::Count)] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 };
 
 // The mode that actually applies to an app: its per-app override when set,

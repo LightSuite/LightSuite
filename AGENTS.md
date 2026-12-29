@@ -13,8 +13,9 @@ Known visual gaps (seen in screenshots; some captures were mid-edit: confirm in 
 ## Purpose and architecture
 
 - Native Win32 C++17 hub for installing/updating/uninstalling/monitoring LightAPM, LightAPO,
-  LightMonitor, LightMusic, LightCleaner, LightTaskMgr, and LightExplorer, and mirroring panels
-  through LightLink. `lightlink.c` stays valid C (C99+), vendored unchanged across apps.
+  LightMonitor, LightMusic, LightCleaner, LightTaskMgr, LightExplorer and LightCompressor, and
+  mirroring panels through LightLink. `lightlink.c` stays valid C (C99+), vendored unchanged
+  across apps.
 - Per-user apps (LightExplorer) use `per_user` catalog entries: asInvoker setup/uninstall
   (`--silent --no-launch`, never `runas`), installed under `%LOCALAPPDATA%\Programs\<name>`;
   state-only LightLink publishers (`link_read_only`) never receive commands.

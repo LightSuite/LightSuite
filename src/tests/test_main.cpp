@@ -41,7 +41,7 @@ ReleaseInfo make_release(std::initializer_list<const wchar_t*> names) {
 }
 
 void test_catalog() {
-    CHECK(app_count() == 7);
+    CHECK(app_count() == 8);
 
     CHECK(app_at(0).id == AppId::Apm);
     CHECK(app_at(1).id == AppId::Apo);
@@ -50,6 +50,7 @@ void test_catalog() {
     CHECK(app_at(4).id == AppId::Cleaner);
     CHECK(app_at(5).id == AppId::TaskMgr);
     CHECK(app_at(6).id == AppId::Explorer);
+    CHECK(app_at(7).id == AppId::Compressor);
 
     CHECK(app_info(AppId::Apm).name == std::wstring(L"LightAPM"));
     CHECK(app_info(AppId::Apo).name == std::wstring(L"LightAPO"));
@@ -58,6 +59,7 @@ void test_catalog() {
     CHECK(app_info(AppId::Cleaner).name == std::wstring(L"LightCleaner"));
     CHECK(app_info(AppId::TaskMgr).name == std::wstring(L"LightTaskMgr"));
     CHECK(app_info(AppId::Explorer).name == std::wstring(L"LightExplorer"));
+    CHECK(app_info(AppId::Compressor).name == std::wstring(L"LightCompressor"));
 
     CHECK(app_at(0).key == std::wstring(L"apm"));
     CHECK(app_at(1).short_name == std::wstring(L"APO"));
@@ -74,6 +76,11 @@ void test_catalog() {
     CHECK(app_at(6).repo == std::wstring(L"LightExplorer"));
     CHECK(app_at(6).exe_name == std::wstring(L"LightExplorer.exe"));
     CHECK(app_at(6).uninstall_key == std::wstring(L"LightExplorer"));
+    CHECK(app_at(7).key == std::wstring(L"compressor"));
+    CHECK(app_at(7).short_name == std::wstring(L"Compressor"));
+    CHECK(app_at(7).repo == std::wstring(L"LightCompressor"));
+    CHECK(app_at(7).exe_name == std::wstring(L"LightCompressor.exe"));
+    CHECK(app_at(7).uninstall_key == std::wstring(L"LightCompressor"));
 
     CHECK(app_at(0).category == std::wstring(L"Performance"));
     CHECK(app_at(1).category == std::wstring(L"Audio"));
@@ -82,6 +89,7 @@ void test_catalog() {
     CHECK(app_at(4).category == std::wstring(L"Maintenance"));
     CHECK(app_at(5).category == std::wstring(L"System"));
     CHECK(app_at(6).category == std::wstring(L"Files"));
+    CHECK(app_at(7).category == std::wstring(L"Files"));
 
     CHECK(app_at(0).tagline ==
           std::wstring(L"APM, FPS and hardware overlay for gaming."));
@@ -97,6 +105,8 @@ void test_catalog() {
           std::wstring(L"Task manager with LightCleaner tools."));
     CHECK(app_at(6).tagline ==
           std::wstring(L"Fast native file manager with Windows 11 look."));
+    CHECK(app_at(7).tagline ==
+          std::wstring(L"Fast native archiver and archive extractor."));
 
     CHECK(app_at(0).description ==
           std::wstring(L"Tracks your actions per minute with a live overlay, an optional "
@@ -127,6 +137,10 @@ void test_catalog() {
                        L"and details panes, search, and real file operations. Optional "
                        L"per-user Explorer integration opens folders or makes it the "
                        L"default file manager."));
+    CHECK(app_at(7).description ==
+          std::wstring(L"Compresses files and folders into .lcp, ZIP, 7z and other "
+                       L"archives, extracts and browses existing archives in-process, "
+                       L"and adds a native Windows 11 shell menu."));
 
     // Suite installs must never let the setup launch the app afterwards:
     // every setup_args carries --no-launch (manual installs keep theirs).
@@ -137,11 +151,13 @@ void test_catalog() {
     CHECK(app_at(4).setup_args == std::wstring(L"--unattended --no-launch"));
     CHECK(app_at(5).setup_args == std::wstring(L"--unattended --no-launch"));
     CHECK(app_at(6).setup_args == std::wstring(L"--silent --no-launch"));
+    CHECK(app_at(7).setup_args == std::wstring(L"--unattended --no-launch"));
     CHECK(app_at(0).uninstall_args == std::wstring(L"--uninstall --unattended"));
     CHECK(app_at(1).uninstall_args == std::wstring(L"--uninstall --quiet"));
     CHECK(app_at(4).uninstall_args == std::wstring(L"--uninstall --unattended"));
     CHECK(app_at(5).uninstall_args == std::wstring(L"--uninstall --unattended"));
     CHECK(app_at(6).uninstall_args == std::wstring(L"--uninstall --silent --no-launch"));
+    CHECK(app_at(7).uninstall_args == std::wstring(L"--uninstall --unattended"));
     CHECK(app_at(2).launch_args == std::wstring(L"--window"));
     CHECK(app_at(0).launch_args == std::wstring(L""));
     CHECK(app_at(1).launch_args == std::wstring(L""));
@@ -149,15 +165,16 @@ void test_catalog() {
     CHECK(app_at(4).launch_args == std::wstring(L""));
     CHECK(app_at(5).launch_args == std::wstring(L""));
     CHECK(app_at(6).launch_args == std::wstring(L""));
+    CHECK(app_at(7).launch_args == std::wstring(L""));
 
     // Per-user asInvoker setup/uninstall for LightExplorer; the other apps
     // stay elevated setups with background launch; state-only LightLink
     // publishers never receive commands.
     CHECK(app_at(6).per_user);
-    CHECK(!app_at(0).per_user && !app_at(5).per_user);
-    CHECK(!app_at(6).background_launch);
+    CHECK(!app_at(0).per_user && !app_at(5).per_user && !app_at(7).per_user);
+    CHECK(!app_at(6).background_launch && !app_at(7).background_launch);
     CHECK(app_at(0).background_launch && app_at(5).background_launch);
-    CHECK(app_at(6).link_read_only && app_at(5).link_read_only);
+    CHECK(app_at(6).link_read_only && app_at(5).link_read_only && app_at(7).link_read_only);
     CHECK(!app_at(0).link_read_only);
 
     CHECK(app_from_key(L"apm") == AppId::Apm);
@@ -167,6 +184,7 @@ void test_catalog() {
     CHECK(app_from_key(L"cleaner") == AppId::Cleaner);
     CHECK(app_from_key(L"taskmgr") == AppId::TaskMgr);
     CHECK(app_from_key(L"explorer") == AppId::Explorer);
+    CHECK(app_from_key(L"compressor") == AppId::Compressor);
     CHECK(app_from_key(L"unknown") == AppId::Count);
     CHECK(app_from_key(L"") == AppId::Count);
     CHECK(app_from_key(L"LightAPM") == AppId::Count);
@@ -239,6 +257,41 @@ void test_explorer_release() {
           static_cast<int>(StartMode::Silent));
     CHECK(effective_start_mode(round, AppId::Explorer) == StartMode::Silent);
     CHECK(effective_start_mode(parse_settings(""), AppId::Explorer) == StartMode::Off);
+}
+
+void test_compressor_release() {
+    // LightCompressor v0.2.1 release naming: Setup-win64 exe + win64 zip +
+    // .sha256 sidecars; the hub picks the setup exe and its sidecar by name.
+    const ReleaseInfo release = parse_release_json(R"json(
+    {
+      "tag_name": "v0.2.1",
+      "assets": [
+        {"name": "LightCompressor-v0.2.1-win64.zip", "browser_download_url": "https://github.com/LightSuite/LightCompressor/releases/download/v0.2.1/LightCompressor-v0.2.1-win64.zip", "size": 5200000},
+        {"name": "LightCompressor-v0.2.1-win64.zip.sha256", "browser_download_url": "https://github.com/LightSuite/LightCompressor/releases/download/v0.2.1/LightCompressor-v0.2.1-win64.zip.sha256", "size": 64},
+        {"name": "LightCompressor-v0.2.1-Setup-win64.exe", "browser_download_url": "https://github.com/LightSuite/LightCompressor/releases/download/v0.2.1/LightCompressor-v0.2.1-Setup-win64.exe", "size": 6100000},
+        {"name": "LightCompressor-v0.2.1-Setup-win64.exe.sha256", "browser_download_url": "https://github.com/LightSuite/LightCompressor/releases/download/v0.2.1/LightCompressor-v0.2.1-Setup-win64.exe.sha256", "size": 64}
+      ]
+    }
+    )json");
+    CHECK(release.valid);
+    CHECK(version_is(release.version, 0, 2, 1));
+    const ReleaseAsset* picked = pick_install_asset(release);
+    CHECK(picked != nullptr);
+    CHECK(picked != nullptr && picked->name == std::wstring(L"LightCompressor-v0.2.1-Setup-win64.exe"));
+    const ReleaseAsset* checksum = picked ? find_checksum_asset(release, *picked) : nullptr;
+    CHECK(checksum != nullptr);
+    CHECK(checksum != nullptr && checksum->name == std::wstring(L"LightCompressor-v0.2.1-Setup-win64.exe.sha256"));
+
+    // Per-app start-mode override uses the LightLink key "compressor".
+    Settings s;
+    s.app_start_mode[static_cast<size_t>(AppId::Compressor)] = static_cast<int>(StartMode::Silent);
+    const std::string text = serialize_settings(s);
+    CHECK(text.find("start_compressor=silent\n") != std::string::npos);
+    const Settings round = parse_settings(text);
+    CHECK(round.app_start_mode[static_cast<size_t>(AppId::Compressor)] ==
+          static_cast<int>(StartMode::Silent));
+    CHECK(effective_start_mode(round, AppId::Compressor) == StartMode::Silent);
+    CHECK(effective_start_mode(parse_settings(""), AppId::Compressor) == StartMode::Off);
 }
 
 void test_versions() {
@@ -673,13 +726,13 @@ void test_identity() {
 }
 
 void test_ui_scale() {
-    CHECK(resolve_ui_dpi(96, 1920, 1040, 960, 640) == 96);
-    CHECK(resolve_ui_dpi(96, 2560, 1400, 960, 640) == 129);
-    CHECK(resolve_ui_dpi(96, 3840, 2120, 960, 640) == 196);
-    CHECK(resolve_ui_dpi(144, 3840, 2120, 960, 640) == 196);
-    CHECK(resolve_ui_dpi(96, 1280, 672, 960, 640) == 90);
-    CHECK(resolve_ui_dpi(0, 1920, 1040, 960, 640) == 96);
-    CHECK(resolve_ui_dpi(120, 0, 0, 960, 640) == 120);
+    CHECK(resolve_ui_dpi(96, 1920, 1040, 960, 698) == 96);
+    CHECK(resolve_ui_dpi(96, 2560, 1400, 960, 698) == 129);
+    CHECK(resolve_ui_dpi(96, 3840, 2120, 960, 698) == 196);
+    CHECK(resolve_ui_dpi(144, 3840, 2120, 960, 698) == 196);
+    CHECK(resolve_ui_dpi(96, 1280, 672, 960, 698) == 82);
+    CHECK(resolve_ui_dpi(0, 1920, 1040, 960, 698) == 96);
+    CHECK(resolve_ui_dpi(120, 0, 0, 960, 698) == 120);
 }
 
 } // namespace
@@ -688,6 +741,7 @@ int main() {
     test_catalog();
     test_taskmgr_release();
     test_explorer_release();
+    test_compressor_release();
     test_versions();
     test_releases();
     test_assets();

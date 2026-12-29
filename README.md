@@ -15,11 +15,11 @@
 
 ## What it is
 
-One window that installs, updates, uninstalls and monitors LightAPM, LightAPO, LightMonitor, LightMusic, LightCleaner, LightTaskMgr and LightExplorer — and mirrors each app's live controls or summary when it is running.
+One window that installs, updates, uninstalls and monitors LightAPM, LightAPO, LightMonitor, LightMusic, LightCleaner, LightTaskMgr, LightExplorer and LightCompressor — and mirrors each app's live controls or summary when it is running.
 
 ## Why
 
-Seven independent apps should not mean seven installers, seven update checks and a browser tab. The hub verifies downloads and installs silently, the apps stay fully standalone, and nothing is bundled or replaced.
+Eight independent apps should not mean eight installers, eight update checks and a browser tab. The hub verifies downloads and installs silently, the apps stay fully standalone, and nothing is bundled or replaced.
 
 ## Inspiration
 
@@ -49,7 +49,7 @@ Get `LightSuiteSetup.exe` from [Releases](https://github.com/LightSuite/LightSui
 
 ## Usage
 
-Run `LightSuite.exe` (`--minimized` tray-only, `--quick` opens with the tray panel, `--page=apo|apm|monitor|music|cleaner|taskmgr|explorer|settings`). Closing hides to the tray. `Open` surfaces the real app window — same process, never a duplicate.
+Run `LightSuite.exe` (`--minimized` tray-only, `--quick` opens with the tray panel, `--page=apo|apm|monitor|music|cleaner|taskmgr|explorer|compressor|settings`). Closing hides to the tray. `Open` surfaces the real app window — same process, never a duplicate.
 
 ## Compatibility
 

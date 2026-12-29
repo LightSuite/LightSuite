@@ -122,6 +122,24 @@ const AppInfo kApps[] = {
         false,
         true,
     },
+    {
+        AppId::Compressor,
+        L"compressor",
+        L"LightCompressor",
+        L"Compressor",
+        L"LightCompressor",
+        L"LightCompressor.exe",
+        L"LightCompressor",
+        L"Files",
+        L"Fast native archiver and archive extractor.",
+        L"Compresses files and folders into .lcp, ZIP, 7z and other archives, extracts and browses existing archives in-process, and adds a native Windows 11 shell menu.",
+        L"--unattended --no-launch",
+        L"--uninstall --unattended",
+        L"",
+        false,
+        false,
+        true,
+    },
 };
 
 wchar_t fold_ascii(wchar_t c) {
@@ -430,7 +448,8 @@ Settings parse_settings(const std::string& text) {
                    parse_app_mode("start_music", AppId::Music) ||
                    parse_app_mode("start_cleaner", AppId::Cleaner) ||
                    parse_app_mode("start_taskmgr", AppId::TaskMgr) ||
-                   parse_app_mode("start_explorer", AppId::Explorer)) {
+                   parse_app_mode("start_explorer", AppId::Explorer) ||
+                   parse_app_mode("start_compressor", AppId::Compressor)) {
             // Per-app override key handled above.
         } else if (key == "silent_background") {
             // Legacy boolean written by earlier builds: 0 = launcher only.
