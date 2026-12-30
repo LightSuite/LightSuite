@@ -1540,8 +1540,24 @@ ForegroundProbe probe_foreground_window(HWND fg, HWND ignore_window)
     p.shell_window =
         fg == GetShellWindow() || fg == GetDesktopWindow() ||
         core::dock_class_is_shell_overlay(cls) || process_name_is_shell(image);
+    // Effective visible rect (RKLauncher fullscreen guard): framed windows use
+    // the client rect mapped to screen so DWM borders/shadows and maximized
+    // work-area windows never count as covering the whole monitor; borderless
+    // / popup windows use the window rect.
     RECT wr{};
-    if (GetWindowRect(fg, &wr))
+    bool have_rect = false;
+    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+    if ((style & (WS_CAPTION | WS_THICKFRAME)) == (WS_CAPTION | WS_THICKFRAME)) {
+        RECT cr{};
+        if (GetClientRect(fg, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+            MapWindowPoints(fg, nullptr, reinterpret_cast<LPPOINT>(&cr), 2);
+            wr = cr;
+            have_rect = true;
+        }
+    }
+    if (!have_rect && GetWindowRect(fg, &wr))
+        have_rect = true;
+    if (have_rect)
         p.rect = core::DockRect{ wr.left, wr.top, wr.right, wr.bottom };
     p.visible = IsWindowVisible(fg) != FALSE;
     p.iconic = IsIconic(fg) != FALSE;
@@ -1553,6 +1569,65 @@ ForegroundProbe probe_foreground_window(HWND fg, HWND ignore_window)
     p.own_process = pid == GetCurrentProcessId() ||
                     (!own_lower.empty() && image == own_lower);
     return p;
+}
+
+bool shell_flyout_process(const std::wstring& name)
+{
+    static const wchar_t* const kFlyout[] = {
+        L"startmenuexperiencehost.exe", L"searchhost.exe", L"searchapp.exe",
+        L"shellexperiencehost.exe", L"shellhost.exe",
+    };
+    for (const wchar_t* shell : kFlyout) {
+        if (name == shell)
+            return true;
+    }
+    return false;
+}
+
+BOOL CALLBACK shell_flyout_enum(HWND h, LPARAM lp)
+{
+    if (!IsWindowVisible(h) || dock_window_cloaked(h))
+        return TRUE;
+    wchar_t cls[128] = {};
+    if (!GetClassNameW(h, cls, 128))
+        return TRUE;
+    if (class_equals_ci(cls, L"Shell_TrayWnd") || class_equals_ci(cls, L"Shell_SecondaryTrayWnd") ||
+        class_equals_ci(cls, L"Progman") || class_equals_ci(cls, L"WorkerW"))
+        return TRUE;
+    RECT r{};
+    if (!GetWindowRect(h, &r) || r.right - r.left < 64 || r.bottom - r.top < 64)
+        return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    bool hit = shell_flyout_process(process_image_leaf_lower(pid));
+    if (!hit) {
+        static const wchar_t* const kCls[] = {
+            L"MultitaskingViewFrame", L"StartMenuExperienceHost", L"SearchHost",
+            L"SearchExperienceHost", L"XamlExplorerHostIslandWindow",
+            L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow",
+            L"Windows.UI.Composition.DesktopWindowContentBridge",
+        };
+        for (const wchar_t* c : kCls) {
+            if (class_equals_ci(cls, c)) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    if (!hit)
+        return TRUE;
+    *reinterpret_cast<bool*>(lp) = true;
+    return FALSE;
+}
+
+// A visible Start/Search/Quick Settings/notification/task-view flyout window
+// keeps the shell overlay state even when the foreground window is not the
+// flyout itself (some Start click paths keep the previous app foreground).
+bool shell_flyout_window_active()
+{
+    bool found = false;
+    EnumWindows(shell_flyout_enum, reinterpret_cast<LPARAM>(&found));
+    return found;
 }
 
 bool desktop_shell_raised_topmost()
@@ -1670,9 +1745,12 @@ core::DockEnv query_dock_env(HWND ignore_window)
         quns_state = -1;
     }
     const bool quns_app = core::dock_quns_is_shell_overlay_state(quns_state);
-    env.shell_overlay = fg_probe.shell_window || quns_app;
+    const bool flyout_active = shell_flyout_window_active();
+    env.shell_overlay = fg_probe.shell_window || quns_app || flyout_active;
     env.fullscreen =
         core::dock_fullscreen_should_hide(fg_covers_monitor, env.shell_overlay, quns_state);
+    if (env.fullscreen && fg && !fg_probe.shell_window && !fg_probe.own_process)
+        env.fullscreen_window = reinterpret_cast<uintptr_t>(fg);
     wchar_t fg_cls[128] = {};
     if (fg)
         GetClassNameW(fg, fg_cls, 128);

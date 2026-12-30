@@ -180,6 +180,16 @@ bool dock_fullscreen_should_hide(bool foreground_covers_monitor, bool shell_over
     return foreground_covers_monitor;
 }
 
+bool dock_fullscreen_latch_holds(bool latched_window_covers, bool fresh_fullscreen,
+                                 bool shell_overlay, bool desktop_active)
+{
+    if (fresh_fullscreen)
+        return true;
+    if (!latched_window_covers)
+        return false;
+    return shell_overlay || desktop_active;
+}
+
 bool dock_window_hides_dock(bool visible, bool iconic, bool cloaked, bool own_process,
                             bool shell_window, const DockRect& window,
                             const DockRect& monitor)
@@ -221,6 +231,28 @@ DockEnv stabilize_dock_env(const DockEnv& fresh, const DockEnv* previous)
     if (!previous)
         return out;
     auto valid_rect = [](const DockRect& r) { return r.right > r.left && r.bottom > r.top; };
+    // Shell overlays (Start/Search/Task View/Quick Settings/menus) and Show
+    // Desktop transiently hide, restyle, reorder or fail to measure Shell_TrayWnd
+    // and its centered icon group. Keep the last proven placement geometry and
+    // visibility so the dock never hides, blinks or jumps to the floating
+    // fallback during a shell transition; enabled/fullscreen still come from
+    // fresh state so real fullscreen apps still hide the dock.
+    if ((fresh.shell_overlay || fresh.desktop_active) && previous->enabled &&
+        previous->taskbar_valid && valid_rect(previous->taskbar)) {
+        out.monitor = previous->monitor;
+        out.work = previous->work;
+        out.taskbar = previous->taskbar;
+        out.taskbar_edge = previous->taskbar_edge;
+        out.taskbar_valid = previous->taskbar_valid;
+        out.taskbar_auto_hide = previous->taskbar_auto_hide;
+        out.dpi = previous->dpi;
+        out.icon_metric = previous->icon_metric;
+        out.widgets_measured = previous->widgets_measured;
+        out.widgets_right = previous->widgets_right;
+        out.center_left = previous->center_left;
+        out.taskbar_visible = previous->taskbar_visible || fresh.shell_overlay;
+        return out;
+    }
     const bool fresh_geom = fresh.taskbar_valid && valid_rect(fresh.taskbar) &&
                             valid_rect(fresh.work) && valid_rect(fresh.monitor);
     const bool prev_geom = previous->taskbar_valid && valid_rect(previous->taskbar) &&

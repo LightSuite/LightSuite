@@ -61,6 +61,11 @@ struct DockEnv {
     int dpi = 96;        // DPI of the monitor that owns the taskbar
     int icon_metric = 0; // SM_CXSMICON for that DPI (0 -> 24 * dpi / 96)
     bool fullscreen = false;
+    // Root HWND of the genuine non-shell fullscreen app that triggered
+    // `fullscreen` (0 when none / QUNS without a window). Used to keep the dock
+    // latched hidden across transient shell-foreground blips (notifications,
+    // volume/IME, Start) while the fullscreen window still covers its monitor.
+    uintptr_t fullscreen_window = 0;
     // False when the taskbar is not actually visible: Shell_TrayWnd hidden or
     // off its monitor (auto-hide slid away), or covered by the foreground.
     bool taskbar_visible = true;
@@ -137,6 +142,13 @@ bool dock_quns_is_shell_overlay_state(int quns_state);
 // still cover the ENTIRE monitor (geometry check) to hide.
 bool dock_fullscreen_should_hide(bool foreground_covers_monitor, bool shell_overlay,
                                  int quns_state);
+
+// Fullscreen latch (pure): fresh detection always wins; otherwise a latched
+// fullscreen window that still covers its monitor stays hidden across
+// transient shell/desktop foreground overlays, and releases once the
+// foreground is a normal app or the window no longer covers.
+bool dock_fullscreen_latch_holds(bool latched_window_covers, bool fresh_fullscreen,
+                                 bool shell_overlay, bool desktop_active);
 
 // True for taskbar/Start/Search/tray/menu/desktop shell window classes whose
 // foreground changes must never hide the dock.

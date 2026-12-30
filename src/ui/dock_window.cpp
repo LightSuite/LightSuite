@@ -26,18 +26,158 @@ bool is_desktop_layer_window(HWND hwnd)
     return _wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0;
 }
 
-// Highest visible desktop shell window (Progman/WorkerW) in top->bottom
-// Z-order. Inserting the floating dock after it places the dock directly above
-// the wallpaper/desktop icons and below every normal application window.
-HWND desktop_layer_anchor(HWND ignore)
+// Root window actually on top at a screen pixel (uses real hit-testing, so it
+// stays correct even when the shell's z-order chain cannot be walked during
+// Start/Search/Task View or Show Desktop).
+HWND root_window_at(int x, int y)
 {
-    for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
-        if (h == ignore || !IsWindowVisible(h))
-            continue;
-        if (is_desktop_layer_window(h))
-            return h;
+    POINT pt{ x, y };
+    HWND h = WindowFromPoint(pt);
+    if (!h)
+        return nullptr;
+    HWND root = GetAncestor(h, GA_ROOT);
+    return root ? root : h;
+}
+
+BOOL CALLBACK desktop_topmost_enum(HWND h, LPARAM lp)
+{
+    if (!IsWindowVisible(h))
+        return TRUE;
+    wchar_t cls[64] = {};
+    if (!GetClassNameW(h, cls, 64))
+        return TRUE;
+    if (_wcsicmp(cls, L"Progman") != 0 && _wcsicmp(cls, L"WorkerW") != 0)
+        return TRUE;
+    if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+        *reinterpret_cast<bool*>(lp) = true;
+        return FALSE;
     }
-    return GetShellWindow();
+    return TRUE;
+}
+
+// True while Show Desktop / desk peek raised any desktop shell window into the
+// topmost band.
+bool desktop_shell_topmost()
+{
+    bool found = false;
+    EnumWindows(desktop_topmost_enum, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+bool window_cloaked_now(HWND hwnd);
+
+bool class_is_shell_or_system(const wchar_t* cls)
+{
+    if (!cls || !*cls)
+        return false;
+    static const wchar_t* const kShell[] = {
+        L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd",
+        L"NotifyIconOverflowWindow", L"TopLevelWindowForOverflowXamlIsland",
+        L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow",
+        L"Xaml_WindowedPopupClass", L"MultitaskingViewFrame", L"ForegroundStaging",
+        L"ApplicationManager_DesktopShellWindow", L"TaskListThumbnailWnd",
+        L"Shell_InputSwitchTopLevelWindow", L"#32768",
+    };
+    for (const wchar_t* s : kShell) {
+        if (_wcsicmp(cls, s) == 0)
+            return true;
+    }
+    return false;
+}
+
+// Desktop host = Progman/WorkerW that actually owns SHELLDLL_DefView (desktop
+// icons), as in open-dock's is_desktop_host.
+bool is_desktop_host(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd) || !is_desktop_layer_window(hwnd))
+        return false;
+    for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        wchar_t cls[64] = {};
+        if (GetClassNameW(c, cls, 64) && _wcsicmp(cls, L"SHELLDLL_DefView") == 0)
+            return true;
+    }
+    return false;
+}
+
+bool is_blocking_app_window(HWND h, HWND dock)
+{
+    if (!h || h == dock || !IsWindowVisible(h) || IsIconic(h))
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == GetCurrentProcessId())
+        return false;
+    if (window_cloaked_now(h))
+        return false;
+    wchar_t cls[128] = {};
+    GetClassNameW(h, cls, 128);
+    if (class_is_shell_or_system(cls))
+        return false;
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    // Ignore tool windows and topmost apps when scanning for Show Desktop.
+    if ((ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_TOPMOST) != 0)
+        return false;
+    return true;
+}
+
+// True when the desktop host is the first non-blocked window in z-order (Show
+// Desktop: all normal app windows minimized/hidden) — robust vs plain click on
+// desktop with app windows still open.
+bool desktop_is_front(HWND dock)
+{
+    int guard = 0;
+    for (HWND h = GetTopWindow(nullptr); h && guard++ < 4096; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (is_desktop_host(h))
+            return true;
+        if (is_blocking_app_window(h, dock))
+            return false;
+    }
+    return false;
+}
+
+bool window_cloaked_now(HWND hwnd)
+{
+    using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+    static DwmGetWindowAttributeFn fn = []() -> DwmGetWindowAttributeFn {
+        HMODULE module = LoadLibraryW(L"dwmapi.dll");
+        if (!module)
+            return nullptr;
+        return reinterpret_cast<DwmGetWindowAttributeFn>(
+            reinterpret_cast<void*>(GetProcAddress(module, "DwmGetWindowAttribute")));
+    }();
+    if (!fn)
+        return false;
+    DWORD cloaked = 0;
+    return SUCCEEDED(fn(hwnd, 14 /*DWMWA_CLOAKED*/, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+
+bool window_above_dock(HWND hwnd, HWND dock)
+{
+    for (HWND cur = GetWindow(dock, GW_HWNDPREV); cur; cur = GetWindow(cur, GW_HWNDPREV)) {
+        if (cur == hwnd)
+            return true;
+    }
+    return false;
+}
+
+// True while a latched fullscreen app window still exists, is visible and
+// actually covers its monitor (so transient shell-foreground blips keep it
+// hidden, but exiting/minimizing fullscreen releases the latch).
+bool window_covers_monitor_now(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        window_cloaked_now(hwnd))
+        return false;
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr))
+        return false;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi))
+        return false;
+    return wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+           wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
 }
 
 // Desktops peek/Show Desktop fades normal windows via DWM. Marking the dock
@@ -81,6 +221,14 @@ DockWindow::~DockWindow()
         UnhookWinEvent(fg_hook_);
         fg_hook_ = nullptr;
     }
+    if (minimize_hook_) {
+        UnhookWinEvent(minimize_hook_);
+        minimize_hook_ = nullptr;
+    }
+    if (zorder_hook_) {
+        UnhookWinEvent(zorder_hook_);
+        zorder_hook_ = nullptr;
+    }
     if (g_dock_window == this)
         g_dock_window = nullptr;
     if (hwnd_ && IsWindow(hwnd_)) {
@@ -112,6 +260,8 @@ bool DockWindow::create()
         return false;
     refresh_items(false);
     g_dock_window = this;
+    msg_shell_hook_ = RegisterWindowMessageW(L"SHELLHOOK");
+    msg_taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
     // Create topmost (docked default); floating mode clears topmost with
     // SetWindowPos(HWND_NOTOPMOST) and inserts at the desktop layer.
     hwnd_ = CreateWindowExW(
@@ -123,12 +273,19 @@ bool DockWindow::create()
         return false;
     }
     exclude_window_from_peek(hwnd_);
+    shell_hook_registered_ = RegisterShellHookWindow(hwnd_) != FALSE;
     SetTimer(hwnd_, kTimerWatch, 250, nullptr);
-    // Observe foreground changes only for prompt revalidation/z-order lock;
-    // no menu hooks, no input hooks, no pause-on-overlay state.
+    // Observe foreground/minimize/desktop-taskbar z-order changes for prompt
+    // revalidation; no menu hooks, no input hooks, no pause-on-overlay state.
     fg_hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                                win_event_proc, 0, 0,
                                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    minimize_hook_ = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+                                     win_event_proc, 0, 0,
+                                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    zorder_hook_ = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr,
+                                   win_event_proc, 0, 0,
+                                   WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     revalidate(true);
     return true;
 }
@@ -152,19 +309,43 @@ void DockWindow::request_exit()
         DestroyWindow(hwnd_);
 }
 
-void DockWindow::win_event_proc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD)
+void DockWindow::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG, LONG, DWORD, DWORD)
 {
     DockWindow* self = g_dock_window;
     if (!self || !self->hwnd_ || self->exiting_)
         return;
-    if (event != EVENT_SYSTEM_FOREGROUND)
+    bool post = false;
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        // Only external foreground changes close the overflow/drag (focus
+        // loss); our own context menu / popup windows must not dismiss it.
+        DWORD fg_pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &fg_pid);
+        if (fg_pid == GetCurrentProcessId())
+            return;
+        post = true;
+    } else if (event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND) {
+        DWORD pid = 0;
+        if (hwnd)
+            GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId())
+            return;
+        post = true;
+    } else if (event == EVENT_OBJECT_REORDER) {
+        if (!hwnd)
+            return;
+        if (!is_desktop_layer_window(hwnd)) {
+            wchar_t cls[128] = {};
+            if (!GetClassNameW(hwnd, cls, 128))
+                return;
+            if (_wcsicmp(cls, L"Shell_TrayWnd") != 0 &&
+                _wcsicmp(cls, L"Shell_SecondaryTrayWnd") != 0)
+                return;
+        }
+        post = true;
+    }
+    if (!post || self->revalidate_posted_)
         return;
-    // Only external foreground changes close the overflow/drag (focus loss);
-    // our own context menu / popup windows must not dismiss it.
-    DWORD fg_pid = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &fg_pid);
-    if (fg_pid == GetCurrentProcessId())
-        return;
+    self->revalidate_posted_ = true;
     PostMessageW(self->hwnd_, WM_APP_REVALIDATE, 0, 0);
 }
 
@@ -270,87 +451,68 @@ void DockWindow::release_surface()
 
 void DockWindow::ensure_window_layer()
 {
-    if (!hwnd_ || !shown_)
+    if (!hwnd_ || !shown_ || menu_open_)
+        return;
+    if (layout_.placement == core::DockPlacement::Hidden)
         return;
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     const bool is_topmost = (ex & WS_EX_TOPMOST) != 0;
-    const DWORD now = GetTickCount();
+    // Sample the first dock icon center: WindowFromPoint performs real
+    // hit-testing on what is actually visible there, so it stays correct even
+    // when Shell_TrayWnd drops out of the enumerable z-order chain during
+    // Start/Search/Task View or when the desktop is raised for Show Desktop.
+    const core::DockRect icon = core::dock_icon_rect(layout_, 0, 1.0);
+    const HWND cover_root = core::dock_rect_valid(icon)
+                                ? root_window_at(layout_.window.left + (icon.left + icon.right) / 2,
+                                                 layout_.window.top + (icon.top + icon.bottom) / 2)
+                                : nullptr;
+    const bool cover_above =
+        cover_root && cover_root != hwnd_ && window_above_dock(cover_root, hwnd_);
+    const bool covered_by_desktop = cover_above && is_desktop_layer_window(cover_root);
+
     if (core::dock_uses_topmost_layer(layout_.placement)) {
-        // Docked in the taskbar: stay in the taskbar's topmost band. Raise only
-        // when the taskbar is actually above us, or once per shell overlay /
-        // desktop transition (Start/Search/Show desktop can raise shell UI in
-        // a way that is not always visible in the regular z-order walk). This
-        // avoids repeated SetWindowPos/style churn while Start is open.
-        taskbar_hwnd_ = FindWindowW(L"Shell_TrayWnd", nullptr);
-        bool need = !is_topmost;
-        if (!need && taskbar_hwnd_) {
-            HWND h = GetTopWindow(nullptr);
-            int guard = 0;
-            while (h && h != hwnd_ && guard++ < 4096) {
-                if (h == taskbar_hwnd_) {
-                    need = true;
-                    break;
-                }
-                h = GetWindow(h, GW_HWNDNEXT);
-            }
+        // Docked in the taskbar band: keep the dock at the front of the topmost
+        // band. The taskbar/Start can transiently raise above it (and disappear
+        // from the enumerable z-order chain); unconditional topmost-front is
+        // cheap, idempotent for layered windows and matches classic always-on-
+        // top docks. Skipped only while our own context menu is open.
+        floating_topmost_ = false;
+        if (!is_topmost) {
+            SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                             SWP_NOSENDCHANGING);
         }
-        const bool overlay_active = shell_overlay_active_ || desktop_active_;
-        const HWND fg = GetForegroundWindow();
-        const bool overlay_entered = !had_shell_overlay_ || !had_desktop_active_;
-        if (!need && overlay_active && (overlay_entered || fg != last_zorder_fg_)) {
-            // One-shot per overlay/foreground transition, coalesced so a burst
-            // of shell events (Show desktop animation) cannot cause flashing.
-            if (last_zorder_tick_ == 0 || now - last_zorder_tick_ >= 150)
-                need = true;
-        }
-        if (need) {
-            // A window currently below the desktop shell layer (floating mode)
-            // ignores a direct HWND_TOPMOST z-order change: bring it to the top
-            // of the normal band first, then promote it into the topmost band.
-            if (!is_topmost) {
-                SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
-            }
-            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
-            last_zorder_tick_ = now;
-            last_zorder_fg_ = fg;
-        }
-        had_shell_overlay_ = shell_overlay_active_;
-        had_desktop_active_ = desktop_active_;
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                         SWP_NOSENDCHANGING);
         return;
     }
-    // Floating desktop-layer: normally non-topmost, placed directly above the
-    // desktop shell (Progman/WorkerW) so normal app windows naturally occlude
-    // it. Show desktop raises the desktop into the topmost band: follow that
-    // state (topmost directly above the raised desktop) and drop back to the
-    // normal layer once the desktop lowers, with no per-tick topmost toggling.
-    HWND anchor = desktop_layer_anchor(hwnd_);
-    if (!anchor)
-        return;
-    const bool anchor_topmost =
-        (GetWindowLongPtrW(anchor, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-    if (is_topmost == anchor_topmost && GetWindow(anchor, GW_HWNDPREV) == hwnd_)
-        return;
-    if (anchor_topmost) {
-        if (!is_topmost)
+    // Floating desktop layer: normal apps naturally occlude the dock. Only
+    // Show Desktop (explicit desktop-front state, open-dock style) or a raised
+    // desktop shell promotes it into the topmost band.
+    if (show_desktop_ || desktop_shell_topmost()) {
+        if (!is_topmost || !floating_topmost_ || (covered_by_desktop && !fullscreen_active_)) {
+            floating_topmost_ = true;
             SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
-        SetWindowPos(hwnd_, anchor, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
-    } else {
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                             SWP_NOSENDCHANGING);
+        }
+        return;
+    }
+    // Desktop not topmost: pin above the desktop shell at the bottom of the
+    // normal band (normal apps stay above the dock). Re-pin if the desktop
+    // itself rose over the dock pixels.
+    if (is_topmost || floating_topmost_ || covered_by_desktop) {
+        floating_topmost_ = false;
         if (is_topmost) {
             SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
-            anchor = desktop_layer_anchor(hwnd_);
-            if (!anchor)
-                return;
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                             SWP_NOSENDCHANGING);
         }
-        SetWindowPos(hwnd_, anchor, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+        SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                         SWP_NOSENDCHANGING);
     }
-    had_shell_overlay_ = shell_overlay_active_;
-    had_desktop_active_ = desktop_active_;
 }
 
 core::DockArrangement DockWindow::arrangement() const
@@ -433,13 +595,122 @@ void DockWindow::revalidate(bool force)
     fresh.enabled = settings_.show_dock;
     fresh.dock_count = settings_.dock_count;
     fresh.dock_mode = settings_.dock_mode;
-    const core::DockEnv env =
-        core::stabilize_dock_env(fresh, env_valid_ ? &last_env_ : nullptr);
+    core::DockEnv env = core::stabilize_dock_env(fresh, env_valid_ ? &last_env_ : nullptr);
+    const ULONGLONG now = GetTickCount64();
+    // Show Desktop (open-dock style): the desktop host is frontmost with no
+    // blocking normal app window above it; confirm after ~150 ms before
+    // promoting the floating dock. Any normal window/focus cancels at once.
+    if (desktop_is_front(hwnd_)) {
+        if (!show_desktop_) {
+            if (desktop_since_ == 0) {
+                desktop_since_ = now;
+                if (hwnd_)
+                    SetTimer(hwnd_, kTimerDesktopConfirm, 160, nullptr);
+            } else if (now - desktop_since_ >= 140) {
+                show_desktop_ = true;
+                if (hwnd_)
+                    KillTimer(hwnd_, kTimerDesktopConfirm);
+            }
+        }
+    } else {
+        show_desktop_ = false;
+        desktop_since_ = 0;
+        if (hwnd_)
+            KillTimer(hwnd_, kTimerDesktopConfirm);
+    }
+    // Fullscreen latch: once a genuine non-shell app covers its monitor, keep
+    // the dock hidden while transient shell foreground overlays (notification,
+    // volume/IME, Start) come and go, and release only when the foreground is
+    // a normal app again or the fullscreen window stops covering its monitor.
+    const bool latch_covers =
+        fullscreen_latched_ && fullscreen_hwnd_ && window_covers_monitor_now(fullscreen_hwnd_);
+    if (env.fullscreen) {
+        if (env.fullscreen_window)
+            fullscreen_hwnd_ = reinterpret_cast<HWND>(env.fullscreen_window);
+        fullscreen_latched_ = fullscreen_hwnd_ != nullptr;
+    } else if (core::dock_fullscreen_latch_holds(latch_covers, false, env.shell_overlay,
+                                                 env.desktop_active)) {
+        env.fullscreen = true;
+    } else {
+        fullscreen_latched_ = false;
+        fullscreen_hwnd_ = nullptr;
+    }
     last_env_ = env;
     env_valid_ = true;
-    shell_overlay_active_ = env.shell_overlay;
-    desktop_active_ = env.desktop_active;
+    fullscreen_active_ = env.fullscreen;
     const core::DockLayout lay = core::compute_dock_layout(env);
+
+    if (lay.placement == core::DockPlacement::Hidden) {
+        placement_pending_ = false;
+        show_pending_ = false;
+        // Debounce transient hide conditions (one probe hiccup during shell or
+        // monitor transitions must never hide/blink the dock). Disabled and a
+        // latched fullscreen app are final.
+        const bool immediate =
+            force || lay.hide_reason == core::DockHideReason::Disabled ||
+            lay.hide_reason == core::DockHideReason::Fullscreen;
+        if (!immediate && shown_) {
+            if (!hide_pending_ || hide_pending_reason_ != lay.hide_reason) {
+                hide_pending_ = true;
+                hide_pending_reason_ = lay.hide_reason;
+                hide_pending_since_ = now;
+                ensure_window_layer();
+                return;
+            }
+            if (now - hide_pending_since_ < 150) {
+                ensure_window_layer();
+                return;
+            }
+        }
+        hide_pending_ = false;
+        cancel_interaction(true);
+        if (shown_)
+            ShowWindow(hwnd_, SW_HIDE);
+        shown_ = false;
+        floating_topmost_ = false;
+        hover_slot_ = -1;
+        hover_overflow_ = -1;
+        hover_t_ = 0.0;
+        tracking_ = false;
+        KillTimer(hwnd_, kTimerAnim);
+        release_surface();
+        layout_ = lay;
+        state_hash_valid_ = false;
+        return;
+    }
+    hide_pending_ = false;
+    // Symmetric show debounce: after being hidden (e.g. exiting fullscreen) the
+    // visible state must persist before showing, so a one-tick probe blip or
+    // shell transition can never make the dock flash.
+    if (!force && !shown_) {
+        if (!show_pending_) {
+            show_pending_ = true;
+            show_pending_since_ = now;
+            return;
+        }
+        if (now - show_pending_since_ < 120)
+            return;
+    }
+    show_pending_ = false;
+
+    // Debounce placement changes between visible modes (docked taskbar vs
+    // floating) so a transient measurement shift never teleports the dock.
+    if (!force && shown_ && layout_.placement != core::DockPlacement::Hidden &&
+        lay.placement != layout_.placement) {
+        if (!placement_pending_ || placement_pending_target_ != lay.placement) {
+            placement_pending_ = true;
+            placement_pending_target_ = lay.placement;
+            placement_pending_since_ = now;
+            ensure_window_layer();
+            return;
+        }
+        if (now - placement_pending_since_ < 350) {
+            ensure_window_layer();
+            return;
+        }
+    }
+    placement_pending_ = false;
+
     const core::DockLayout& old = layout_;
     const bool same_layout =
         shown_ && lay.placement == old.placement && lay.hide_reason == old.hide_reason &&
@@ -454,21 +725,6 @@ void DockWindow::revalidate(bool force)
     if (same_layout && !force) {
         layout_.work = lay.work;
         ensure_window_layer();
-        return;
-    }
-    if (lay.placement == core::DockPlacement::Hidden) {
-        cancel_interaction(true);
-        if (shown_)
-            ShowWindow(hwnd_, SW_HIDE);
-        shown_ = false;
-        hover_slot_ = -1;
-        hover_overflow_ = -1;
-        hover_t_ = 0.0;
-        tracking_ = false;
-        KillTimer(hwnd_, kTimerAnim);
-        release_surface();
-        layout_ = lay;
-        state_hash_valid_ = false;
         return;
     }
     const bool was_shown = shown_;
@@ -910,8 +1166,10 @@ void DockWindow::show_menu(int slot, int overflow_index, bool from_overflow)
     POINT pt{};
     GetCursorPos(&pt);
     SetForegroundWindow(hwnd_);
+    menu_open_ = true;
     const int cmd = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x,
                                      pt.y, hwnd_, nullptr);
+    menu_open_ = false;
     PostMessageW(hwnd_, WM_NULL, 0, 0);
     DestroyMenu(menu);
     if (from_overflow && overflow_open_ && !exiting_)
@@ -973,6 +1231,22 @@ LRESULT DockWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
     auto hit_overflow = [&](int mx, int my) -> int {
         return hit_overflow_screen(paint_rect_.left + mx, paint_rect_.top + my);
     };
+    if (msg != 0 && msg == msg_taskbar_created_) {
+        if (!revalidate_posted_) {
+            revalidate_posted_ = true;
+            PostMessageW(hwnd_, WM_APP_REVALIDATE, 0, 0);
+        }
+        return 0;
+    }
+    if (msg != 0 && msg == msg_shell_hook_) {
+        if (wp == HSHELL_WINDOWACTIVATED || wp == 0x8004 /*HSHELL_RUDEAPPACTIVATED*/) {
+            if (!revalidate_posted_) {
+                revalidate_posted_ = true;
+                PostMessageW(hwnd_, WM_APP_REVALIDATE, 0, 0);
+            }
+        }
+        return 0;
+    }
     switch (msg) {
     case WM_NCHITTEST: {
         // Click-through outside the interactive icon/overflow rects: clicks
@@ -1011,8 +1285,28 @@ LRESULT DockWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
             dismiss_tick();
             return 0;
         }
+        if (wp == kTimerDesktopConfirm) {
+            KillTimer(hwnd_, kTimerDesktopConfirm);
+            revalidate();
+            return 0;
+        }
         break;
+    case WM_WINDOWPOSCHANGING: {
+        auto* wpos = reinterpret_cast<WINDOWPOS*>(lp);
+        // Floating desktop layer: always pin to the bottom of the normal band
+        // (Windows keeps it directly above the desktop shell) unless Show
+        // Desktop promoted it into the topmost band. This is the standard
+        // desktop-widget layer: normal apps naturally occlude it and the shell
+        // reordering windows never moves it behind the desktop.
+        if (wpos && layout_.placement == core::DockPlacement::Floating && !floating_topmost_ &&
+            wpos->hwndInsertAfter != HWND_NOTOPMOST && wpos->hwndInsertAfter != HWND_TOPMOST) {
+            wpos->hwndInsertAfter = HWND_BOTTOM;
+            wpos->flags &= ~SWP_NOZORDER;
+        }
+        return 0;
+    }
     case WM_APP_REVALIDATE: {
+        revalidate_posted_ = false;
         // External focus change: close an open overflow / cancel a drag and
         // reset hover magnification (re-arms only on the next real mouse move).
         const bool had_hover = hover_slot_ >= 0 || hover_overflow_ >= 0 || hover_t_ > 0.0;
@@ -1036,9 +1330,22 @@ LRESULT DockWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(hwnd_, kTimerWatch);
         KillTimer(hwnd_, kTimerAnim);
         KillTimer(hwnd_, kTimerOverflowDismiss);
+        KillTimer(hwnd_, kTimerDesktopConfirm);
         if (fg_hook_) {
             UnhookWinEvent(fg_hook_);
             fg_hook_ = nullptr;
+        }
+        if (minimize_hook_) {
+            UnhookWinEvent(minimize_hook_);
+            minimize_hook_ = nullptr;
+        }
+        if (zorder_hook_) {
+            UnhookWinEvent(zorder_hook_);
+            zorder_hook_ = nullptr;
+        }
+        if (shell_hook_registered_) {
+            DeregisterShellHookWindow(hwnd_);
+            shell_hook_registered_ = false;
         }
         release_surface();
         hwnd_ = nullptr;

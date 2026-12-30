@@ -1270,6 +1270,13 @@ void test_dock() {
         CHECK(dock_fullscreen_should_hide(false, false, kDockQunsRunningD3dFullScreen));
         CHECK(!dock_fullscreen_should_hide(false, false, kDockQunsBusy));
         CHECK(dock_fullscreen_should_hide(true, false, kDockQunsRunningD3dFullScreen));
+        // Fullscreen latch: stays hidden across shell blips while the latched
+        // fullscreen window covers; releases for normal foreground/no cover.
+        CHECK(dock_fullscreen_latch_holds(true, true, false, false));
+        CHECK(dock_fullscreen_latch_holds(true, false, true, false));
+        CHECK(dock_fullscreen_latch_holds(true, false, false, true));
+        CHECK(!dock_fullscreen_latch_holds(true, false, false, false));
+        CHECK(!dock_fullscreen_latch_holds(false, false, true, false));
         // Auto-hide against the taskbar's actual window rect: fully off-monitor
         // and a thin slid-away sliver both hide; revealed/hovered shows.
         const DockRect auto_hidden{ 0, 1080, 1920, 1120 };
@@ -1398,6 +1405,26 @@ void test_dock() {
         moved.widgets_measured = false;
         const DockEnv remeasured = stabilize_dock_env(moved, &good);
         CHECK(!remeasured.widgets_measured); // taskbar changed: do not reuse stale slot
+        // Shell overlay/Show Desktop keep the proven slot even if the taskbar
+        // probe momentarily changes/hides or the centered group is missing;
+        // a real fullscreen app still hides.
+        DockEnv overlay_bad = good;
+        overlay_bad.shell_overlay = true;
+        overlay_bad.desktop_active = true;
+        overlay_bad.taskbar = DockRect{ 0, 1020, 1600, 1080 };
+        overlay_bad.widgets_measured = false;
+        overlay_bad.taskbar_visible = false;
+        const DockEnv held_overlay = stabilize_dock_env(overlay_bad, &good);
+        const DockLayout overlay_lay = compute_dock_layout(held_overlay);
+        CHECK(held_overlay.taskbar_visible && held_overlay.widgets_measured &&
+              held_overlay.center_left == good.center_left &&
+              overlay_lay.placement == DockPlacement::Docked &&
+              overlay_lay.window.left == compute_dock_layout(good).window.left);
+        DockEnv overlay_fs = good;
+        overlay_fs.desktop_active = true;
+        overlay_fs.fullscreen = true;
+        CHECK(compute_dock_layout(stabilize_dock_env(overlay_fs, &good)).hide_reason ==
+              DockHideReason::Fullscreen);
         DockEnv fs = good;
         fs.fullscreen = true;
         CHECK(compute_dock_layout(fs).hide_reason == DockHideReason::Fullscreen);

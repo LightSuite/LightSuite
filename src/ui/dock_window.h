@@ -35,6 +35,7 @@ public:
     static constexpr UINT kTimerWatch = 1;
     static constexpr UINT kTimerAnim = 2;
     static constexpr UINT kTimerOverflowDismiss = 3;
+    static constexpr UINT kTimerDesktopConfirm = 4;
     static constexpr UINT WM_APP_REVALIDATE = WM_APP + 1;
 
 private:
@@ -80,8 +81,28 @@ private:
     HINSTANCE instance_ = nullptr;
     bool dev_mode_ = false;
     HWND hwnd_ = nullptr;
-    HWND taskbar_hwnd_ = nullptr;
     HWINEVENTHOOK fg_hook_ = nullptr;
+    HWINEVENTHOOK minimize_hook_ = nullptr;
+    HWINEVENTHOOK zorder_hook_ = nullptr;
+    UINT msg_shell_hook_ = 0;
+    UINT msg_taskbar_created_ = 0;
+    bool shell_hook_registered_ = false;
+    bool revalidate_posted_ = false;
+    bool floating_topmost_ = false;
+    bool menu_open_ = false;
+    bool fullscreen_active_ = false;
+    bool hide_pending_ = false;
+    ULONGLONG hide_pending_since_ = 0;
+    core::DockHideReason hide_pending_reason_ = core::DockHideReason::None;
+    bool placement_pending_ = false;
+    core::DockPlacement placement_pending_target_ = core::DockPlacement::Hidden;
+    ULONGLONG placement_pending_since_ = 0;
+    bool show_pending_ = false;
+    ULONGLONG show_pending_since_ = 0;
+    bool fullscreen_latched_ = false;
+    HWND fullscreen_hwnd_ = nullptr;
+    bool show_desktop_ = false;
+    ULONGLONG desktop_since_ = 0;
     AppIcons icons_;
     Theme theme_{};
     core::Settings settings_{};
@@ -113,12 +134,6 @@ private:
     core::DockArrangement preview_{};
     core::DockEnv last_env_{};
     bool env_valid_ = false;
-    bool shell_overlay_active_ = false;
-    bool desktop_active_ = false;
-    bool had_shell_overlay_ = false;
-    bool had_desktop_active_ = false;
-    HWND last_zorder_fg_ = nullptr;
-    DWORD last_zorder_tick_ = 0;
     uint64_t state_hash_ = 0;
     bool state_hash_valid_ = false;
     HDC mem_dc_ = nullptr;
