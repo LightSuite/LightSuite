@@ -75,19 +75,22 @@ constexpr int kSetRightX = kContentX + kSetLeftW + kSetColGap; // 580
 constexpr int kSetRightW = kContentW - kSetLeftW - kSetColGap; // 356
 constexpr int kSetCardY = 100;
 constexpr int kSetPrefPad = 14;
-constexpr int kSetPrefRowH = 64;
-constexpr int kSetPrefsH = kSetPrefPad * 2 + 3 * kSetPrefRowH; // 220
-constexpr int kSetAppsY = kSetCardY + kSetPrefsH + 16;        // 336
+constexpr int kSetPrefRowH = 50;
+constexpr int kSetPrefsH = kSetPrefPad * 2 + 5 * kSetPrefRowH; // 278
+constexpr int kSetAppsY = kSetCardY + kSetPrefsH + 16;        // 394
 constexpr int kSetAppsPad = 12;
 constexpr int kSetAppRowH = 28;
 constexpr int kSetAppsH = kSetAppsPad * 2 + static_cast<int>(core::AppId::Count) * kSetAppRowH; // 248
 constexpr int kSetUpdateY = kSetCardY;                        // 100
 constexpr int kSetUpdateH = 164;
-constexpr int kSetReadyY = kSetUpdateY + kSetUpdateH + 16;    // 280
+constexpr int kSetReadyY = kSetUpdateY + kSetUpdateH + 12;    // 276
 constexpr int kSetReadyH = 136;
-constexpr int kSetLinkY = kSetReadyY + kSetReadyH + 16;       // 432
+constexpr int kSetLinkY = kSetReadyY + kSetReadyH + 12;       // 424
 constexpr int kSetLinkH = 56;
-constexpr int kSetLinkGap = 12;
+constexpr int kSetAboutY = kSetLinkY + kSetLinkH + 12;        // 492
+constexpr int kSetAboutH = 154;
+constexpr wchar_t kAboutRepoLabel[] = L"LightSuite on GitHub";
+constexpr wchar_t kAboutRepoUrl[] = L"https://github.com/LightSuite/LightSuite";
 constexpr int kSetAppSegW = 64;
 constexpr int kSetAppSegGap = 5;
 constexpr int kSetAppSegH = 24;
@@ -252,8 +255,10 @@ void force_foreground(HWND hwnd)
     if (!hwnd || !IsWindow(hwnd))
         return;
     const HWND foreground = GetForegroundWindow();
-    if (foreground == hwnd)
+    if (foreground == hwnd && !IsIconic(hwnd)) {
+        SetFocus(hwnd);
         return;
+    }
     const DWORD foreground_tid = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
     const DWORD current_tid = GetCurrentThreadId();
     bool attached = false;
@@ -264,6 +269,13 @@ void force_foreground(HWND hwnd)
     if (attached)
         AttachThreadInput(current_tid, foreground_tid, FALSE);
     if (GetForegroundWindow() != hwnd) {
+        // Topmost toggle + SwitchToThisWindow fallback when the shell refuses
+        // a normal SetForegroundWindow (background launch / tray handoff).
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
         using SwitchToThisWindowFn = void(WINAPI*)(HWND, BOOL);
         static SwitchToThisWindowFn switch_fn = []() -> SwitchToThisWindowFn {
             HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -275,6 +287,7 @@ void force_foreground(HWND hwnd)
         if (switch_fn)
             switch_fn(hwnd, TRUE);
     }
+    SetFocus(hwnd);
 }
 
 } // namespace
@@ -2018,6 +2031,17 @@ void MainWindow::toggle_setting(bool startup)
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void MainWindow::toggle_shortcut(int which)
+{
+    const bool want = !platform::shortcut_enabled(which);
+    if (!platform::set_shortcut(which, want)) {
+        set_notice(want ? L"Could not create the shortcut." : L"Could not remove the shortcut.", true);
+        return;
+    }
+    rebuild_hot();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void MainWindow::set_start_mode(core::StartMode mode)
 {
     if (settings_.start_mode == mode)
@@ -2250,6 +2274,12 @@ void MainWindow::activate(const Hot& hot)
     case Action::ToggleStartupChecks:
         toggle_setting(false);
         break;
+    case Action::ToggleDesktopShortcut:
+        toggle_shortcut(0);
+        break;
+    case Action::ToggleStartMenuShortcut:
+        toggle_shortcut(1);
+        break;
     case Action::SetStartMode:
         set_start_mode(static_cast<core::StartMode>(std::max(0, std::min(2, hot.arg))));
         break;
@@ -2263,8 +2293,8 @@ void MainWindow::activate(const Hot& hot)
     case Action::OpenDataFolder:
         platform::shell_open(platform::suite_data_dir());
         break;
-    case Action::OpenGithub:
-        platform::shell_open_url(L"https://github.com/LightSuite");
+    case Action::OpenRepo:
+        platform::shell_open_url(kAboutRepoUrl);
         break;
     case Action::PanelOpenMain:
         break;
@@ -2674,13 +2704,15 @@ void MainWindow::rebuild_hot()
         const int left_w = kSetLeftW;
         const int right_x = kSetRightX;
         const int right_w = kSetRightW;
-        static const Action kToggleActions[2] = { Action::ToggleStartup, Action::ToggleStartupChecks };
-        for (int i = 0; i < 2; ++i) {
+        static const Action kToggleActions[4] = { Action::ToggleStartup, Action::ToggleStartupChecks,
+                                                  Action::ToggleDesktopShortcut,
+                                                  Action::ToggleStartMenuShortcut };
+        for (int i = 0; i < 4; ++i) {
             const int y = kSetCardY + kSetPrefPad + i * kSetPrefRowH;
             add_hot(left_x, y, left_x + left_w, y + kSetPrefRowH, kToggleActions[i], 0);
         }
         {
-            const int y = kSetCardY + kSetPrefPad + 2 * kSetPrefRowH;
+            const int y = kSetCardY + kSetPrefPad + 4 * kSetPrefRowH;
             const int seg_w = 64, seg_gap = 6;
             const int group_l = left_x + left_w - 18 - (3 * seg_w + 2 * seg_gap);
             const int group_y = y + (kSetPrefRowH - 30) / 2;
@@ -2717,11 +2749,10 @@ void MainWindow::rebuild_hot()
             add_hot(bl, kSetLinkY + 13, bl + bw, kSetLinkY + 43, Action::OpenDataFolder, 0);
         }
         {
-            const std::wstring label = L"Open";
-            const int bw = std::max(72, text_w(fonts_.button, label) + 34);
-            const int y = kSetLinkY + kSetLinkH + kSetLinkGap;
-            const int bl = right_x + right_w - 16 - bw;
-            add_hot(bl, y + 13, bl + bw, y + 43, Action::OpenGithub, 0);
+            const int btn_y = kSetAboutY + kSetAboutH - 12 - 32;
+            const int right = right_x + right_w - 16;
+            const int bw = std::max(96, text_w(fonts_.button, kAboutRepoLabel) + 24);
+            add_hot(right - bw, btn_y, right, btn_y + 32, Action::OpenRepo, 0);
         }
     }
 
@@ -3575,24 +3606,31 @@ void MainWindow::paint_settings(Canvas& c)
 
     auto draw_switch = [&](int x, int y, bool on) {
         const COLORREF track = on ? theme_.accent : blend_color(theme_.control, theme_.text2, 0.55);
-        pill(c, x, y, x + 42, y + 24, 12, track, on ? kNoEdge : theme_.border);
-        c.fill_circle(S(x + (on ? 30 : 12)), S(y + 12), S(8), kOnSolid);
+        pill(c, x, y, x + 40, y + 20, 10, track, on ? kNoEdge : theme_.border);
+        c.fill_circle(S(x + (on ? 30 : 10)), S(y + 10), S(8), kOnSolid);
     };
 
     txt(c, fonts_.label, L"PREFERENCES", left_x + 4, 76, left_x + left_w - 4, 90, DT_LEFT, theme_.text2);
     txt(c, fonts_.label, L"LIGHTSUITE", right_x + 4, 76, right_x + right_w - 4, 90, DT_LEFT, theme_.text2);
 
-    // ---- Left column: one preferences card with generous 64px rows --------
+    // ---- Left column: one preferences card with compact 50px rows --------
     pill(c, left_x, kSetCardY, left_x + left_w, kSetCardY + kSetPrefsH, 12, theme_.card, theme_.border);
-    for (int i = 0; i < 3; ++i) {
+    static const Action kToggleActions[4] = { Action::ToggleStartup, Action::ToggleStartupChecks,
+                                              Action::ToggleDesktopShortcut,
+                                              Action::ToggleStartMenuShortcut };
+    for (int i = 0; i < 5; ++i) {
         const int row_y = kSetCardY + kSetPrefPad + i * kSetPrefRowH;
-        const bool toggle_row = i < 2;
-        const Action row_action = i == 0 ? Action::ToggleStartup : Action::ToggleStartupChecks;
-        const bool hover = toggle_row && hover_ == Key{ row_action, 0 };
-        if (hover)
-            pill(c, left_x + 6, row_y + 4, left_x + left_w - 6, row_y + kSetPrefRowH - 4, 8,
+        const bool toggle_row = i < 4;
+        const Action row_action = toggle_row ? kToggleActions[i] : Action::SetStartMode;
+        const bool hover = (toggle_row || i == 4) && hover_.action == row_action &&
+                           (toggle_row ? hover_.arg == 0 : true);
+        if (hover && toggle_row)
+            pill(c, left_x + 6, row_y + 3, left_x + left_w - 6, row_y + kSetPrefRowH - 3, 8,
                  style_hover_card(theme_), kNoEdge);
-        const wchar_t* glyph = i == 0 ? kGlyphStartup : (i == 1 ? kGlyphSync : kGlyphApp);
+        const wchar_t* glyph = i == 0 ? kGlyphStartup
+                                : i == 1 ? kGlyphSync
+                                : i < 4 ? kGlyphLink
+                                        : kGlyphApp;
         draw_glyph_tile(c, left_x + 16, row_y + (kSetPrefRowH - 34) / 2, glyph);
 
         std::wstring title, line;
@@ -3602,14 +3640,20 @@ void MainWindow::paint_settings(Canvas& c)
         } else if (i == 1) {
             title = L"Check for updates on start";
             line = L"Look for new app and LightSuite releases when LightSuite opens.";
+        } else if (i == 2) {
+            title = L"Desktop shortcut";
+            line = L"Create a per-user desktop shortcut for LightSuite.";
+        } else if (i == 3) {
+            title = L"Start Menu shortcut";
+            line = L"Add LightSuite to the Start Menu for this user.";
         } else {
             title = L"Start installed apps";
             line = L"Tray, taskbar or off.";
         }
-        txt(c, fonts_.card_title, title, left_x + 64, row_y + 12, left_x + left_w - 18, row_y + 32,
+        txt(c, fonts_.card_title, title, left_x + 64, row_y + 6, left_x + left_w - 18, row_y + 24,
             DT_LEFT | DT_END_ELLIPSIS, theme_.text);
         int text_r = left_x + left_w - 18;
-        if (i == 2) {
+        if (i == 4) {
             const int seg_w = 64, seg_gap = 6;
             const int group_l = left_x + left_w - 18 - (3 * seg_w + 2 * seg_gap);
             const int group_y = row_y + (kSetPrefRowH - 30) / 2;
@@ -3631,15 +3675,18 @@ void MainWindow::paint_settings(Canvas& c)
                     active ? theme_.on_accent : theme_.text2);
             }
         } else {
-            const bool on = i == 0 ? settings_.start_with_windows : settings_.check_updates_on_start;
-            const int toggle_x = left_x + left_w - 18 - 42;
-            const int toggle_y = row_y + (kSetPrefRowH - 24) / 2;
+            const bool on = i == 0 ? settings_.start_with_windows
+                            : i == 1 ? settings_.check_updates_on_start
+                            : i == 2 ? platform::shortcut_enabled(0)
+                                     : platform::shortcut_enabled(1);
+            const int toggle_x = left_x + left_w - 18 - 40;
+            const int toggle_y = row_y + (kSetPrefRowH - 20) / 2;
             draw_switch(toggle_x, toggle_y, on);
             text_r = toggle_x - 12;
         }
-        txt(c, fonts_.small, line, left_x + 64, row_y + 34, text_r, row_y + 52,
+        txt(c, fonts_.small, line, left_x + 64, row_y + 25, text_r, row_y + 41,
             DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
-        if (i < 2)
+        if (i < 4)
             c.fill_rect(S(left_x + 16), S(row_y + kSetPrefRowH - 1), S(left_x + left_w - 16),
                         S(row_y + kSetPrefRowH), blend_color(theme_.card, theme_.border, 0.65));
     }
@@ -3795,22 +3842,38 @@ void MainWindow::paint_settings(Canvas& c)
             rd_y + 124, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
     }
 
-    // Right column bottom rows: data folder + GitHub.
-    for (int i = 0; i < 2; ++i) {
-        const int y = kSetLinkY + i * (kSetLinkH + kSetLinkGap);
+    // Data folder row + About & credits card at the bottom of the right column.
+    {
+        const int y = kSetLinkY;
         pill(c, right_x, y, right_x + right_w, y + kSetLinkH, 12, theme_.card, theme_.border);
-        draw_glyph_tile(c, right_x + 16, y + 11, i == 0 ? kGlyphFolder : kGlyphLink);
-        const std::wstring title = i == 0 ? L"Data folder" : L"LightSuite on GitHub";
-        const std::wstring line = i == 0 ? platform::suite_data_dir() : L"github.com/LightSuite";
-        const std::wstring label = i == 0 ? L"Open folder" : L"Open";
-        const int bw = std::max(i == 0 ? 76 : 72, text_w(fonts_.button, label) + 34);
+        draw_glyph_tile(c, right_x + 16, y + 11, kGlyphFolder);
+        const std::wstring label = L"Open folder";
+        const int bw = std::max(76, text_w(fonts_.button, label) + 34);
         const int bl = right_x + right_w - 16 - bw;
-        txt(c, fonts_.card_title, title, right_x + 64, y + 9, right_x + right_w - 24, y + 26,
+        txt(c, fonts_.card_title, L"Data folder", right_x + 64, y + 9, right_x + right_w - 24, y + 26,
             DT_LEFT | DT_END_ELLIPSIS, theme_.text);
-        txt(c, fonts_.small, line, right_x + 64, y + 29, bl - 10, y + 45, DT_LEFT | DT_END_ELLIPSIS,
-            theme_.text2);
+        txt(c, fonts_.small, platform::suite_data_dir(), right_x + 64, y + 29, bl - 10, y + 45,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
         draw_button(c, bl, y + 13, bw, 30, label, ButtonStyle::Secondary,
-                    Key{ i == 0 ? Action::OpenDataFolder : Action::OpenGithub, 0 }, false);
+                    Key{ Action::OpenDataFolder, 0 }, false);
+    }
+    {
+        const int y = kSetAboutY;
+        pill(c, right_x, y, right_x + right_w, y + kSetAboutH, 12, theme_.card, theme_.border);
+        txt(c, fonts_.card_title, L"About & credits", right_x + 16, y + 12, right_x + right_w - 16,
+            y + 30, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        const std::wstring ver = L"LightSuite " LIGHTSUITE_VERSION_WIDE;
+        txt(c, fonts_.body_strong, ver, right_x + 16, y + 34, right_x + right_w - 16, y + 52,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        txt(c, fonts_.small, L"Created by Daniel Khadour  |  MIT License", right_x + 16, y + 54,
+            right_x + right_w - 16, y + 70, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        txt(c, fonts_.small, L"Icons: Segoe Fluent Icons  |  LightLink: LightSuite", right_x + 16,
+            y + 72, right_x + right_w - 16, y + 88, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        const int btn_y = y + kSetAboutH - 12 - 32;
+        const int right = right_x + right_w - 16;
+        const int bw = std::max(96, text_w(fonts_.button, kAboutRepoLabel) + 24);
+        draw_button(c, right - bw, btn_y, bw, 32, kAboutRepoLabel, ButtonStyle::Secondary,
+                    Key{ Action::OpenRepo, 0 }, false);
     }
 }
 

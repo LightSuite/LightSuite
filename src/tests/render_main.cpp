@@ -60,6 +60,10 @@ struct State {
     bool autostart_value = false;
     int save_settings_calls = 0;
     core::Settings saved_settings{};
+    int shortcut_calls = 0;
+    bool shortcut_desktop = true;
+    bool shortcut_start_menu = true;
+    bool shortcut_ok = true;
     int runtime_calls = 0;
     int link_reads = 0;
     bool launch_ok = true;
@@ -102,6 +106,8 @@ bool fake_app_window_iconic(const core::AppInfo& app);
 bool fake_shell_open(const std::wstring& path);
 bool fake_shell_open_url(const std::wstring& url);
 bool fake_set_autostart(bool enabled);
+bool fake_shortcut_enabled(int which);
+bool fake_set_shortcut(int which, bool enabled);
 bool fake_save_settings(const core::Settings& settings);
 bool fake_read_release_cache(const std::wstring& repo, int max_age_seconds, std::string& out);
 void fake_write_release_cache(const std::wstring& repo, const std::string& json);
@@ -128,6 +134,8 @@ SuiteReadiness fake_inspect_suite_readiness();
 #define shell_open fake_shell_open
 #define shell_open_url fake_shell_open_url
 #define set_autostart fake_set_autostart
+#define shortcut_enabled fake_shortcut_enabled
+#define set_shortcut fake_set_shortcut
 #define save_settings fake_save_settings
 #define read_release_cache fake_read_release_cache
 #define write_release_cache fake_write_release_cache
@@ -157,6 +165,8 @@ SuiteReadiness fake_inspect_suite_readiness();
 #undef shell_open
 #undef shell_open_url
 #undef set_autostart
+#undef shortcut_enabled
+#undef set_shortcut
 #undef save_settings
 #undef read_release_cache
 #undef write_release_cache
@@ -324,6 +334,23 @@ bool fake_set_autostart(bool enabled)
         return false; // injected failure: Run value left unchanged
     s.autostart_value = enabled;
     return true; // prod behavior under fake state: Run key is never touched
+}
+bool fake_shortcut_enabled(int which)
+{
+    const fakes::State& s = fakes::state();
+    return which == 0 ? s.shortcut_desktop : s.shortcut_start_menu;
+}
+bool fake_set_shortcut(int which, bool enabled)
+{
+    fakes::State& s = fakes::state();
+    s.shortcut_calls++;
+    if (!s.shortcut_ok)
+        return false;
+    if (which == 0)
+        s.shortcut_desktop = enabled;
+    else
+        s.shortcut_start_menu = enabled;
+    return true; // prod behavior under fake state: no shortcut file is touched
 }
 bool fake_save_settings(const core::Settings& settings)
 {
@@ -2394,6 +2421,17 @@ void flow_settings_toggles_modes()
     flow_assert(f, L"checks.on", g_win->settings_.check_updates_on_start && fakes::state().save_settings_calls == 3 &&
                                   fakes::state().saved_settings.check_updates_on_start,
                 L"Check for updates on start toggled + saved");
+    click_hot(MainWindow::Action::ToggleDesktopShortcut, 0, f, L"toggle_desktop_off");
+    flow_assert(f, L"desktop.off", fakes::state().shortcut_calls == 1 && !fakes::state().shortcut_desktop &&
+                                       fakes::state().shortcut_start_menu,
+                L"Desktop shortcut toggle removes only the desktop shortcut");
+    click_hot(MainWindow::Action::ToggleStartMenuShortcut, 0, f, L"toggle_startmenu_off");
+    flow_assert(f, L"startmenu.off", fakes::state().shortcut_calls == 2 && !fakes::state().shortcut_start_menu,
+                L"Start Menu shortcut toggle is independent");
+    click_hot(MainWindow::Action::ToggleDesktopShortcut, 0, f, L"toggle_desktop_on");
+    flow_assert(f, L"desktop.on", fakes::state().shortcut_calls == 3 && fakes::state().shortcut_desktop &&
+                                      !fakes::state().shortcut_start_menu,
+                L"Desktop shortcut toggle creates it again without touching Start Menu");
     click_hot(MainWindow::Action::SetStartMode, 0, f, L"mode_silent");
     flow_assert(f, L"mode.silent", g_win->settings_.start_mode == core::StartMode::Silent &&
                                        fakes::state().save_settings_calls == 4 && fakes::state().hide_calls == 1 &&
@@ -2411,10 +2449,10 @@ void flow_settings_toggles_modes()
     flow_assert(f, L"data_folder.opened", !fakes::state().shell_opened.empty() &&
                                               fakes::state().shell_opened.back() == L"open:C:\\Fake\\LightSuiteRender\\data",
                 L"Open folder uses the isolated data folder path");
-    click_hot(MainWindow::Action::OpenGithub, 0, f, L"open_github");
-    flow_assert(f, L"github.opened", !fakes::state().shell_opened.empty() &&
-                                         fakes::state().shell_opened.back() == L"url:https://github.com/LightSuite",
-                L"GitHub Open -> shell_open_url");
+    click_hot(MainWindow::Action::OpenRepo, 0, f, L"open_repo");
+    flow_assert(f, L"repo.opened", !fakes::state().shell_opened.empty() &&
+                                       fakes::state().shell_opened.back() == L"url:https://github.com/LightSuite/LightSuite",
+                L"LightSuite on GitHub button -> shell_open_url");
     flow_png(f, L"02_after", L"main");
 }
 

@@ -49,6 +49,10 @@ core::Settings load_settings();     // defaults when missing/invalid
 bool save_settings(const core::Settings& settings);
 bool autostart_enabled();
 bool set_autostart(bool enabled);   // HKCU Run "LightSuite" = "<exe>" --minimized
+// Per-user shortcut toggles (0 = Desktop, 1 = Start Menu). Preference is
+// stored under HKCU\Software\LightSuite; default ON for existing installs.
+bool shortcut_enabled(int which);
+bool set_shortcut(int which, bool enabled); // create/remove per-user shortcut; DEV blocked
 
 // ------------------------------------------------------------ release cache
 // Raw GitHub "latest release" JSON cached as cache_dir()\release_<repo>.json.

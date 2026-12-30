@@ -46,13 +46,14 @@ Counts: 54 rows — probado 39, falla 0, no cubrible 11, pendiente 4.
 
 | Control / surface | Code | Status | Evidence / gap |
 |---|---|---|---|
-| Start with Windows row (+ failure notice, setting kept, nothing saved) | `main_window.cpp:1551-1567,2217-2221` | probado | `settings_toggles_modes.startup.on/off`; failure: `failure_edges.startup.failure_notice` |
-| Check for updates on start row | `main_window.cpp:1561-1564` | probado | `settings_toggles_modes.toggle_checks/checks.on` |
+| Start with Windows row (+ failure notice, setting kept, nothing saved) | `main_window.cpp` (`toggle_setting`) | probado | `settings_toggles_modes.startup.on/off`; failure: `failure_edges.startup.failure_notice` |
+| Check for updates on start row | `main_window.cpp` (`toggle_setting`) | probado | `settings_toggles_modes.toggle_checks/checks.on` |
+| Desktop shortcut / Start Menu shortcut rows (independent 40x20 toggles, per-user IShellLinkW, DEV blocked) | `main_window.cpp` (`toggle_shortcut`, `rebuild_hot`), `platform/platform.cpp` (`shortcut_enabled`/`set_shortcut`) | probado (UI/fake) | `settings_toggles_modes.desktop.off/on,startmenu.off`; real shortcut file writes no cubrible |
 | Start installed apps segmented Silent / Minimized / Off (hides visible window in place; save) | `main_window.cpp:1569-1584,2223-2231` | probado | `settings_toggles_modes.mode_silent,minimized,off`; icons/terminate fallback (`apply_mode_conversion:1601-1637`) only via code — mode conversion fallback not driven (pendiente) |
 | Per-app start-mode card: Auto / Silent / Minimized / Off x 8 apps | `main_window.cpp` `paint_settings`/`rebuild_hot` | probado | `settings_overrides` (app0 all 4 choices + app1/app2 Off; remaining apps' non-Off choices same segmented handler, not individually driven); renders `settings/normal` |
 | Data folder `Open folder` row | `main_window.cpp:2244-2249,1804-1806` | probado | `settings_toggles_modes.open_data_folder.*` (isolated fake data dir) |
-| GitHub `Open` row | `main_window.cpp:2250-2255,1807-1809` | probado | `settings_toggles_modes.open_github.*` |
-| Settings layout/render (rows, switches, overrides) | `main_window.cpp:2994-3112` | probado | renders `settings/normal` x4 variants; flow PNGs |
+| About & credits card (`LightSuite <ver>`, Created by Daniel Khadour, MIT License, single `LightSuite on GitHub` standard button, icon/LightLink credits) | `main_window.cpp` (`paint_settings`, `rebuild_hot`, `Action::OpenRepo`) | probado | `settings_toggles_modes.open_repo.*`; renders `settings/normal` (DEV blocks URL open in prod) |
+| Settings layout/render (rows, 40x20 switches, overrides, About card) | `main_window.cpp` (`paint_settings`, `rebuild_hot`) | probado | renders `settings/normal` x4 variants; flow PNGs |
 
 ## Quick panel, tray, splash
 

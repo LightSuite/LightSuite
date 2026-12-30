@@ -81,10 +81,12 @@ private:
         CancelJob,
         ToggleStartup,
         ToggleStartupChecks,
+        ToggleDesktopShortcut,
+        ToggleStartMenuShortcut,
         SetStartMode,
         SetAppStartMode,
         OpenDataFolder,
-        OpenGithub,
+        OpenRepo,
         PanelOpenMain,
         // Standard-view controls (LightLink)
         Slider,
@@ -251,6 +253,7 @@ private:
     void activate(const Hot& hot);
     void activate_app_primary(int app);
     void toggle_setting(bool startup);
+    void toggle_shortcut(int which);
     void set_start_mode(core::StartMode mode);
     void set_app_start_mode(int app, int override_mode);
     void apply_mode_conversion(int app);

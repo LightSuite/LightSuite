@@ -58,6 +58,7 @@ struct Options {
     bool no_startmenu = false;
     bool no_launch = false;
     bool relaunch = false;
+    int startup = -1; // -1 preserve existing on update, 0 off, 1 on
     std::wstring dir_override;
     std::wstring uninstall_dir;
     bool uninstall_remove_data = false;
@@ -75,6 +76,7 @@ struct SetupState {
     bool opt_desktop = true;
     bool opt_start_menu = true;
     bool opt_launch = true;
+    bool opt_startup = false;
     bool opt_remove_data = false;
     bool installed_before = false;
     bool install_ok = false;
@@ -86,7 +88,7 @@ struct SetupState {
     UiFonts fonts;
     int dpi = 96;
     HICON icon = nullptr;
-    RECT rc_opt1{}, rc_opt2{}, rc_opt3{}, rc_primary{}, rc_secondary{};
+    RECT rc_opt1{}, rc_opt2{}, rc_opt3{}, rc_opt4{}, rc_primary{}, rc_secondary{};
     bool hover_primary = false, hover_secondary = false;
     int s(int v) const { return MulDiv(v, dpi, 96); }
 };
@@ -302,6 +304,24 @@ void reg_delete_value(HKEY root, const wchar_t* subkey, const wchar_t* name)
     }
 }
 
+std::wstring reg_get_string(HKEY root, const wchar_t* subkey, const wchar_t* name)
+{
+    HKEY key = nullptr;
+    std::wstring out;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+        return out;
+    wchar_t buf[1024] = L"";
+    DWORD type = 0, bytes = sizeof(buf) - sizeof(wchar_t);
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(buf), &bytes) ==
+            ERROR_SUCCESS &&
+        type == REG_SZ) {
+        buf[(sizeof(buf) / sizeof(wchar_t)) - 1] = L'\0';
+        out = buf;
+    }
+    RegCloseKey(key);
+    return out;
+}
+
 bool dir_exists(const std::wstring& p)
 {
     const DWORD a = GetFileAttributesW(p.c_str());
@@ -354,7 +374,8 @@ void close_running_app()
 }
 
 bool install_product(const std::wstring& dir, bool create_desktop, bool create_startmenu,
-                     bool elevated_allowed_system, std::wstring& status, bool& error)
+                     bool elevated_allowed_system, int startup_mode, std::wstring& status,
+                     bool& error)
 {
     error = false;
     auto fail = [&](const std::wstring& msg) {
@@ -378,15 +399,27 @@ bool install_product(const std::wstring& dir, bool create_desktop, bool create_s
     }
     if (create_desktop)
         create_link(desktop_lnk(), exe, dir, L"LightSuite - hub for the Light apps", exe);
+    else
+        delete_file_if_exists(desktop_lnk());
     if (create_startmenu)
         create_link(startmenu_lnk(), exe, dir, L"LightSuite - hub for the Light apps", exe);
+    else
+        delete_file_if_exists(startmenu_lnk());
     if (elevated_allowed_system) {
         const std::wstring public_desktop = public_desktop_lnk();
-        if (create_desktop && !public_desktop.empty())
-            create_link(public_desktop, exe, dir, L"LightSuite - hub for the Light apps", exe);
+        if (!public_desktop.empty()) {
+            if (create_desktop)
+                create_link(public_desktop, exe, dir, L"LightSuite - hub for the Light apps", exe);
+            else
+                delete_file_if_exists(public_desktop);
+        }
         const std::wstring common_menu = common_startmenu_lnk();
-        if (create_startmenu && !common_menu.empty())
-            create_link(common_menu, exe, dir, L"LightSuite - hub for the Light apps", exe);
+        if (!common_menu.empty()) {
+            if (create_startmenu)
+                create_link(common_menu, exe, dir, L"LightSuite - hub for the Light apps", exe);
+            else
+                delete_file_if_exists(common_menu);
+        }
         wchar_t date[16] = L"";
         SYSTEMTIME st{};
         GetLocalTime(&st);
@@ -411,6 +444,19 @@ bool install_product(const std::wstring& dir, bool create_desktop, bool create_s
                       static_cast<DWORD>((size_bytes + 1023) / 1024));
         reg_set_dword(HKEY_LOCAL_MACHINE, kUninstallKey, L"NoModify", 1);
         reg_set_dword(HKEY_LOCAL_MACHINE, kUninstallKey, L"NoRepair", 1);
+    }
+    {
+        const std::wstring run_cmd = L"\"" + exe + L"\" --minimized";
+        const std::wstring existing = reg_get_string(HKEY_CURRENT_USER, kRunKey, L"LightSuite");
+        const bool existing_enabled = existing.find(L"--minimized") != std::wstring::npos;
+        if (startup_mode == 1)
+            reg_set_string(HKEY_CURRENT_USER, kRunKey, L"LightSuite", run_cmd);
+        else if (startup_mode == 0)
+            reg_delete_value(HKEY_CURRENT_USER, kRunKey, L"LightSuite");
+        else if (existing_enabled)
+            reg_set_string(HKEY_CURRENT_USER, kRunKey, L"LightSuite", run_cmd);
+        else if (!existing.empty())
+            reg_delete_value(HKEY_CURRENT_USER, kRunKey, L"LightSuite");
     }
     status = L"LightSuite " LIGHTSUITE_VERSION_WIDE L" installed to " + dir;
     return true;
@@ -763,6 +809,9 @@ void paint_setup(SetupState& st)
     y += st.s(30);
     st.rc_opt3 = RECT{ left, y, right, y + st.s(26) };
     checkbox(st.rc_opt3, L"Launch LightSuite after installing", st.opt_launch);
+    y += st.s(30);
+    st.rc_opt4 = RECT{ left, y, right, y + st.s(26) };
+    checkbox(st.rc_opt4, L"Start with Windows (minimized to tray)", st.opt_startup);
     y += st.s(34);
     if (!st.status.empty()) {
         draw_wrapped(c, st.fonts.small_strong, st.status, RECT{ left, y, right, y + st.s(44) },
@@ -788,8 +837,8 @@ void do_install(SetupState& st)
     InvalidateRect(st.hwnd, nullptr, FALSE);
     UpdateWindow(st.hwnd);
     const bool system = !g_opt.no_system && g_opt.elevated;
-    const bool ok = install_product(st.install_dir, st.opt_desktop, st.opt_start_menu, system, st.status,
-                                    st.status_error);
+    const bool ok = install_product(st.install_dir, st.opt_desktop, st.opt_start_menu, system,
+                                    st.opt_startup ? 1 : 0, st.status, st.status_error);
     st.install_ok = ok;
     st.stage = SetupState::Stage::Done;
     InvalidateRect(st.hwnd, nullptr, FALSE);
@@ -891,6 +940,11 @@ LRESULT CALLBACK setup_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (in_row(st->rc_opt4)) {
+                st->opt_startup = !st->opt_startup;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (in(st->rc_primary)) {
                 if (!g_opt.elevated && !g_opt.no_system) {
                     std::wstring extra;
@@ -900,6 +954,7 @@ LRESULT CALLBACK setup_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                         extra += L" --no-startmenu";
                     if (!st->opt_launch)
                         extra += L" --no-launch";
+                    extra += st->opt_startup ? L" --startup" : L" --no-startup";
                     if (!g_opt.dir_override.empty())
                         extra += L" --dir \"" + g_opt.dir_override + L"\"";
                     extra += L" --auto";
@@ -973,6 +1028,10 @@ Options parse_options()
             o.no_launch = true;
         else if (a == L"--relaunch")
             o.relaunch = true;
+        else if (a == L"--startup")
+            o.startup = 1;
+        else if (a == L"--no-startup")
+            o.startup = 0;
         else if (a == L"--remove-data")
             o.uninstall_remove_data = true;
         else if (a == L"--auto")
@@ -1041,6 +1100,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 args += L" --no-launch";
             if (g_opt.relaunch)
                 args += L" --relaunch";
+            if (g_opt.startup == 1)
+                args += L" --startup";
+            else if (g_opt.startup == 0)
+                args += L" --no-startup";
             if (g_opt.uninstall_remove_data)
                 args += L" --remove-data";
             if (!g_opt.dir_override.empty())
@@ -1058,7 +1121,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         std::wstring status;
         bool error = false;
         const bool ok = install_product(dir, !g_opt.no_shortcuts, !g_opt.no_shortcuts,
-                                        !g_opt.no_system && g_opt.elevated, status, error);
+                                        !g_opt.no_system && g_opt.elevated, g_opt.startup, status,
+                                        error);
         if (ok && g_opt.relaunch && !g_opt.no_launch) {
             launch_app_unelevated(join_ws(dir, L"LightSuite.exe"));
             // Hub self-update: remove the downloaded setup once this process exits.
@@ -1100,6 +1164,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         st->opt_desktop = !g_opt.no_desktop && !g_opt.no_shortcuts;
         st->opt_start_menu = !g_opt.no_startmenu && !g_opt.no_shortcuts;
         st->opt_launch = !g_opt.no_launch;
+        if (g_opt.startup >= 0) {
+            st->opt_startup = g_opt.startup == 1;
+        } else if (st->installed_before) {
+            const std::wstring run = reg_get_string(HKEY_CURRENT_USER, kRunKey, L"LightSuite");
+            st->opt_startup = run.find(L"--minimized") != std::wstring::npos;
+        }
     }
     st->opt_remove_data = g_opt.uninstall_remove_data;
 
@@ -1114,7 +1184,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wc.lpszClassName = L"LightSuite.Setup";
     RegisterClassExW(&wc);
 
-    const int cw = st->s(560), ch = st->s(396);
+    const int cw = st->s(560), ch = st->s(420);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;

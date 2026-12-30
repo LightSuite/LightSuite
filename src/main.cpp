@@ -195,8 +195,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (existing) {
             if (quit_flag)
                 PostMessageW(existing, WM_APP_QUIT_REQUEST, 0, 0);
-            else if (!start_minimized)
+            else if (!start_minimized) {
+                DWORD existing_pid = 0;
+                GetWindowThreadProcessId(existing, &existing_pid);
+                if (existing_pid)
+                    AllowSetForegroundWindow(existing_pid);
                 PostMessageW(existing, WM_APP_SHOW, static_cast<WPARAM>(page_code_for(page)), 0);
+            }
         }
         if (mutex)
             CloseHandle(mutex);

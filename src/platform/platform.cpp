@@ -701,6 +701,46 @@ bool set_autostart(bool enabled) {
     return rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND;
 }
 
+bool shortcut_enabled(int which) {
+    const wchar_t* name = which == 0 ? L"ShortcutDesktop" : L"ShortcutStartMenu";
+    DWORD value = 1, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\LightSuite", name, RRF_RT_REG_DWORD, nullptr,
+                     &value, &size) == ERROR_SUCCESS) {
+        return value != 0;
+    }
+    return true;
+}
+
+bool set_shortcut(int which, bool enabled) {
+    if (!suite_can_mutate()) return false; // DEV: never touch shortcuts
+    const wchar_t* name = which == 0 ? L"ShortcutDesktop" : L"ShortcutStartMenu";
+    const std::wstring exe = exe_path();
+    if (exe.empty()) return false;
+    const std::wstring dir = exe_dir();
+    const wchar_t* desc = L"LightSuite - hub for the Light apps";
+    const std::wstring folder = which == 0 ? detail::desktop_dir() : detail::start_menu_programs_dir();
+    const std::wstring lnk = folder.empty() ? std::wstring() : join_path(folder, L"LightSuite.lnk");
+    bool ok = true;
+    if (enabled) {
+        ok = !lnk.empty() && detail::create_shortcut(lnk, exe, dir, desc, exe, L"");
+    } else {
+        ok = lnk.empty() || detail::remove_shortcut(lnk);
+        // Also remove our all-users shortcut when the caller can write there.
+        const std::wstring pub_dir = detail::known_folder(
+            which == 0 ? FOLDERID_PublicDesktop : FOLDERID_CommonPrograms, nullptr);
+        if (!pub_dir.empty())
+            detail::remove_shortcut(join_path(pub_dir, L"LightSuite.lnk"));
+    }
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\LightSuite", 0, nullptr, 0, KEY_SET_VALUE,
+                        nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        DWORD value = enabled ? 1 : 0;
+        RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+        RegCloseKey(key);
+    }
+    return ok;
+}
+
 // ------------------------------------------------------------ release cache
 
 bool read_release_cache(const std::wstring& repo, int max_age_seconds,
