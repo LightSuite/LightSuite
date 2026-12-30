@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -16,6 +17,7 @@
 
 #include "app_version.h"
 #include "core/catalog.h"
+#include "core/dock.h"
 #include "core/lightlink.h"
 #include "fonts.h"
 #include "gfx.h"
@@ -81,7 +83,14 @@ private:
         CancelJob,
         ToggleStartup,
         ToggleStartupChecks,
+        ToggleCloseToTray,
+        ToggleDock,
+        SetDockBackground,
+        SetDockMode,
+        ToggleCustomizeApps,
+        ResetAppStartModes,
         SetStartMode,
+        OpenAppStartMode,
         SetAppStartMode,
         OpenDataFolder,
         OpenGithub,
@@ -180,6 +189,57 @@ private:
         int rows_top = 100;
         int about_top = -1;
     };
+    // Single source of truth for the whole Settings page: cards, rows, unified
+    // segmented groups, per-app expander rows, dropdown popup, scrollbar and
+    // tooltip rects. Paint, hit-test, keyboard and scroll all read this.
+    struct SettingsLayout {
+        bool expander_open = false;
+        int installed_count = 0;
+        int installed[static_cast<size_t>(core::AppId::Count)]{};
+        int customized_count = 0;
+        RECT startup_card{};
+        RECT appearance_card{};
+        RECT update_card{};
+        RECT ready_card{};
+        RECT data_card{};
+        RECT github_card{};
+        RECT startup_win_row{};
+        RECT checks_row{};
+        RECT close_tray_row{};
+        RECT startapps_row{};
+        RECT expander_row{};
+        RECT empty_row{};
+        RECT reset_row{};
+        RECT reset_button{};
+        RECT start_mode_seg[3]{};
+        RECT dock_row{};
+        RECT dock_mode_row{};
+        RECT dock_mode_seg[2]{};
+        RECT dock_bg_row{};
+        RECT dock_bg_seg[3]{};
+        RECT app_row[static_cast<size_t>(core::AppId::Count)]{};
+        RECT app_ctl[static_cast<size_t>(core::AppId::Count)]{};
+        RECT update_action{};
+        RECT data_action{};
+        RECT github_action{};
+        RECT ready_install_path{};
+        RECT ready_data_path{};
+        RECT data_path{};
+        int viewport_top = 68;
+        int viewport_bottom = 624;
+        int content_h = 0;
+        int max_scroll = 0;
+        bool scrollbar_visible = false;
+        int scrollbar_x = 944;
+        int scrollbar_track_y = 76;
+        int scrollbar_track_h = 0;
+        int scrollbar_thumb_y = 0;
+        int scrollbar_thumb_h = 0;
+        bool menu_open = false;
+        int menu_app = -1;
+        RECT menu{};
+        RECT item[4]{};
+    };
     struct CheckResult {
         int index = -1;
         bool ok = false;
@@ -215,6 +275,7 @@ private:
     void reload_theme_fonts();
     void show_main(int page_code);
     void quit_app();
+    void close_requested();
     // force=true refreshes runtime + all LightLink states immediately (direct
     // calls, tests, startup); timer ticks pass false to reuse the cached
     // runtime snapshot and poll background app state files at a slower cadence.
@@ -240,6 +301,18 @@ private:
     // state
     void refresh_installed();
     void recompute_update_flags();
+    void create_settings_tooltip();
+    void settings_update_tooltips(const SettingsLayout& lay);
+    void settings_clear_tooltips();
+    void set_settings_scroll(int value);
+    void ensure_settings_visible(int local_top, int local_bottom);
+    void open_app_mode_menu(int app);
+    void reset_app_start_modes();
+    std::wstring middle_truncate(const UiFont& font, const std::wstring& value, int max_logical_w) const;
+    void draw_segmented(Canvas& c, const RECT seg[3], const wchar_t* const labels[3], int selected,
+                        Action action, bool enabled) const;
+    void draw_segmented2(Canvas& c, const RECT seg[2], const wchar_t* const labels[2], int selected,
+                         Action action, bool enabled) const;
     void start_check(bool force, bool allow_network);
     static void check_worker(HWND hwnd, bool force, bool allow_network);
     void on_release_result(CheckResult* result);
@@ -251,8 +324,23 @@ private:
     void activate(const Hot& hot);
     void activate_app_primary(int app);
     void toggle_setting(bool startup);
+    void toggle_close_to_tray();
     void set_start_mode(core::StartMode mode);
     void set_app_start_mode(int app, int override_mode);
+    SettingsLayout settings_layout() const;
+    // Viewport-space (scroll-applied) geometry for Settings controls; paint,
+    // hit-test and click prechecks share the same logical layout + scroll.
+    RECT settings_viewport_rect(const RECT& local) const;
+    bool settings_menu_contains_logical(int lx, int ly) const;
+    // Runs the open-dropdown click precheck for logical client coords. Returns
+    // true when the click was consumed (any click outside the menu closes it,
+    // including the menu's own control; clicking an item returns false).
+    bool settings_menu_press(int lx, int ly);
+    // Closes the Settings dropdown from any non-item event (wheel, resize,
+    // non-client click, focus loss, tab/page change) and refreshes hots/UI.
+    void settings_dismiss_popup();
+    void close_mode_menu(bool keep_focus);
+    void paint_app_mode_menu(Canvas& c, const SettingsLayout& lay);
     void apply_mode_conversion(int app);
     void finish_mode_change();
     void start_install_queue(std::vector<int> queue, bool updating);
@@ -277,6 +365,14 @@ private:
     bool catalog_any() const;
     bool catalog_all_ok() const;
     bool release_ready(const AppState& st) const;
+
+    // Suite Dock: the dock UI runs in its own dock-host process so its
+    // lifetime is independent from the hub window/tray. The hub only starts
+    // and stops that helper from the persisted show_dock setting.
+    void toggle_dock();
+    void set_dock_background(int mode);
+    void set_dock_mode(int mode);
+    void dock_sync();
 
     // tray / quick panel
     void add_tray_icon();
@@ -304,6 +400,28 @@ private:
     void sync_resolution_scale(int monitor_dpi, HWND anchor, const RECT* suggested, bool recenter);
     int outer_window_width() const;
     int outer_window_height() const;
+
+    // Responsive main-window layout derived from the current logical client
+    // size (96-DPI units) and shared by paint, hit-test, tooltips and scroll.
+    int content_x() const;
+    int content_w() const;
+    bool status_strip_visible() const;
+    int strip_top() const;
+    int strip_h() const;
+    int set_view_bottom() const;
+    int set_left_w() const;
+    int set_right_x() const;
+    int set_right_w() const;
+    int home_columns() const;
+    int home_card_w() const;
+    int home_card_h() const;
+    int home_card_step() const;
+    int sidebar_step() const;
+    int sidebar_item_h() const;
+    int sidebar_settings_top() const;
+    int sidebar_settings_bottom() const;
+    void set_client_layout_size(int logical_w, int logical_h);
+    void update_layout_size_from_hwnd();
 
     // painting
     void rebuild_hot();
@@ -345,6 +463,8 @@ private:
     // members
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
+    int client_w_ = 960; // logical 96-DPI client size (resizable window)
+    int client_h_ = 698;
     HICON icon_big_ = nullptr;
     HICON icon_small_ = nullptr;
     HWND quick_hwnd_ = nullptr;
@@ -377,6 +497,16 @@ private:
     std::vector<Hot> quick_hots_;
     Key hover_;
     Key pressed_;
+    int dropdown_open_app_ = -1; // Settings per-app start-mode popup (-1 closed)
+    int dropdown_active_ = 0;    // highlighted/checked choice in the open popup
+    int settings_focus_app_ = -1; // dropdown row with keyboard focus on Settings
+    bool settings_expander_open_ = false; // collapsed by default
+    int settings_scroll_ = 0;             // logical px, Settings content offset
+    bool settings_scroll_drag_ = false;
+    int settings_scroll_drag_offset_ = 0;
+    HWND settings_tip_hwnd_ = nullptr;
+    int settings_tips_added_ = 0;
+    std::array<std::wstring, 4> settings_tip_texts_;
     Key quick_hover_;
     Key quick_pressed_;
     bool mouse_tracking_ = false;
@@ -444,6 +574,13 @@ private:
 
     // quick panel
     bool quick_visible_ = false;
+
+    // Suite Dock host lifecycle (separate process; hub never owns dock UI)
+    bool dock_enabled_ = false;
+    double dock_last_toggle_ms_ = 0.0;
+    double dock_last_toggle_save_ms_ = 0.0;
+    double dock_last_toggle_sync_ms_ = 0.0;
+    double dock_last_toggle_ui_ms_ = 0.0;
 
     // render perf: skip link polls while dragging (poll_links slows the
     // timer itself while hidden in the tray); app-page controls layout

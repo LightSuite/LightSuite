@@ -64,6 +64,7 @@ Keeping a handful of standalone utilities up to date usually means bookmarking e
 - **The whole Light family:** LightAPM, LightAPO, LightMonitor, LightMusic, LightCleaner, LightTaskMgr, LightExplorer and LightCompressor.
 - **Apps stay standalone:** LightSuite never writes another app's config or presets; the owner app is the only writer, and every app remains usable on its own.
 - **Choose how apps start:** set each app — or all of them at once — to **Silent** (tray only), **Minimized** (tray and taskbar) or **Off** (launcher only). Switching a mode applies in place, with no flashing window and no app restart.
+- **Close to tray (optional):** keep LightSuite running in the tray when you close its window; off by default so closing exits and removes the optional dock.
 
 **Live controls**
 
@@ -82,7 +83,7 @@ Keeping a handful of standalone utilities up to date usually means bookmarking e
 **Tray**
 
 - **Tray quick panel:** a single click on the tray icon shows every app's state and its primary action. Start, stop, update or install without opening the main window.
-- **Close hides to the tray:** clicking the window close button parks LightSuite in the tray.
+- **Tray and close:** `--minimized` / `--quick` park LightSuite in the tray; by default closing the hub window exits completely (dock, hooks and timers torn down), or enable **Close to tray** in Settings to keep it running in the tray while the window hides.
 - **Private by default:** no telemetry; network access is limited to GitHub release metadata and downloads. Settings live in `%LOCALAPPDATA%\LightSuite`.
 - **Scriptable:** `--minimized`, `--quick`, `--page=<app|settings>` and unattended setup with `--unattended`.
 
@@ -125,7 +126,8 @@ Run `LightSuite.exe` normally, or start it the way you want:
 | Change an app's live controls | Open its app page while the app is running, then use the mirrored controls |
 | Change start mode | Open **Settings** and pick Silent, Minimized or Off per app or for all apps |
 | Uninstall an app | Open its app page and use the uninstall button |
-| Hide the window | Close it; LightSuite stays in the tray |
+| Hide the window instead of quitting | Turn on **Close to tray** in Settings, then close the window (LightSuite stays in the tray); with it off, closing exits completely |
+| Quit from the tray | Right-click the tray icon and choose **Quit LightSuite** (always exits and tears down the dock) |
 | Silent setup | Run `LightSuiteSetup.exe --unattended` |
 
 ## Building from source

@@ -14,9 +14,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <cwctype>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/identity.h"
@@ -660,6 +663,91 @@ bool save_settings(const core::Settings& settings) {
     return write_text_file(path, core::serialize_settings(settings));
 }
 
+namespace {
+// Coalescing background writer: at most one write in flight and only the
+// latest payload is kept, so rapid toggles never queue up disk flushes.
+class SettingsWriter {
+public:
+    ~SettingsWriter() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        if (thread_.joinable())
+            thread_.join();
+    }
+    bool enqueue(const core::Settings& settings) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            pending_ = settings;
+            has_pending_ = true;
+            if (!thread_.joinable())
+                thread_ = std::thread([this] { run(); });
+        }
+        cv_.notify_all();
+        return true;
+    }
+    void flush() {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return !has_pending_ && !writing_; });
+    }
+private:
+    void run() {
+        for (;;) {
+            core::Settings settings;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [this] { return stop_ || has_pending_; });
+                if (!has_pending_ && stop_)
+                    return;
+                settings = pending_;
+                has_pending_ = false;
+                writing_ = true;
+            }
+            const std::wstring path = settings_path();
+            const std::wstring parent = parent_path(path);
+            // The dock host owns dock_order/dock_count. Preserve whatever it
+            // last persisted so hub saves (toggle/background/etc.) never
+            // clobber a dock arrangement changed while the hub was open.
+            std::string disk_text;
+            if (read_text_file(path, disk_text)) {
+                const core::Settings disk = core::parse_settings(disk_text);
+                settings.dock_count = disk.dock_count;
+                for (int i = 0; i < 9; ++i)
+                    settings.dock_order[i] = disk.dock_order[i];
+            }
+            if (!parent.empty() && ensure_dir(parent))
+                write_text_file(path, core::serialize_settings(settings));
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                writing_ = false;
+            }
+            cv_.notify_all();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    core::Settings pending_{};
+    bool has_pending_ = false;
+    bool writing_ = false;
+    bool stop_ = false;
+};
+SettingsWriter& settings_writer() {
+    static SettingsWriter writer;
+    return writer;
+}
+} // namespace
+
+bool save_settings_async(const core::Settings& settings) {
+    return settings_writer().enqueue(settings);
+}
+
+void flush_settings() {
+    settings_writer().flush();
+}
+
 bool autostart_enabled() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
@@ -1299,6 +1387,383 @@ bool start_self_relaunch(const std::wstring& exe_path) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
+}
+
+namespace {
+
+bool class_has_ci(const wchar_t* text, const wchar_t* needle)
+{
+    if (!text || !needle || !*needle) return false;
+    for (const wchar_t* p = text; *p; ++p) {
+        size_t i = 0;
+        while (needle[i] && towlower(p[i]) == towlower(needle[i])) ++i;
+        if (!needle[i]) return true;
+    }
+    return false;
+}
+
+bool class_equals_ci(const wchar_t* text, const wchar_t* exact)
+{
+    if (!text || !exact) return false;
+    while (*text && *exact) {
+        if (towlower(*text) != towlower(*exact)) return false;
+        ++text;
+        ++exact;
+    }
+    return *text == L'\0' && *exact == L'\0';
+}
+
+struct DockMeasureCtx {
+    bool has_widgets = false;
+    RECT widgets{};
+    bool has_center = false;
+    RECT center{};
+};
+
+BOOL CALLBACK dock_measure_child(HWND child, LPARAM lp)
+{
+    auto* ctx = reinterpret_cast<DockMeasureCtx*>(lp);
+    const LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
+    if ((style & WS_VISIBLE) == 0)
+        return TRUE;
+    wchar_t cls[128] = {};
+    if (!GetClassNameW(child, cls, 128))
+        return TRUE;
+    const bool is_widget = class_has_ci(cls, L"Widgets") || class_has_ci(cls, L"Weather");
+    const bool is_center = class_equals_ci(cls, L"Start") || class_equals_ci(cls, L"SearchBox") ||
+                           class_equals_ci(cls, L"TaskView") || class_equals_ci(cls, L"MSTaskSwWClass") ||
+                           class_has_ci(cls, L"TaskListButton") ||
+                           class_has_ci(cls, L"RunningApplications");
+    if (!is_widget && !is_center)
+        return TRUE;
+    RECT r{};
+    if (!GetWindowRect(child, &r) || r.right <= r.left || r.bottom <= r.top)
+        return TRUE;
+    if (is_widget) {
+        if (!ctx->has_widgets) {
+            ctx->widgets = r;
+            ctx->has_widgets = true;
+        } else {
+            ctx->widgets.left = std::min(ctx->widgets.left, r.left);
+            ctx->widgets.top = std::min(ctx->widgets.top, r.top);
+            ctx->widgets.right = std::max(ctx->widgets.right, r.right);
+            ctx->widgets.bottom = std::max(ctx->widgets.bottom, r.bottom);
+        }
+    }
+    if (is_center) {
+        if (!ctx->has_center) {
+            ctx->center = r;
+            ctx->has_center = true;
+        } else {
+            ctx->center.left = std::min(ctx->center.left, r.left);
+            ctx->center.top = std::min(ctx->center.top, r.top);
+            ctx->center.right = std::max(ctx->center.right, r.right);
+            ctx->center.bottom = std::max(ctx->center.bottom, r.bottom);
+        }
+    }
+    return TRUE;
+}
+
+bool dock_window_cloaked(HWND hwnd)
+{
+    if (!hwnd) return false;
+    using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+    static DwmGetWindowAttributeFn fn = []() -> DwmGetWindowAttributeFn {
+        HMODULE module = LoadLibraryW(L"dwmapi.dll");
+        if (!module) return nullptr;
+        return reinterpret_cast<DwmGetWindowAttributeFn>(
+            reinterpret_cast<void*>(GetProcAddress(module, "DwmGetWindowAttribute")));
+    }();
+    if (!fn) return false;
+    DWORD cloaked = 0;
+    return SUCCEEDED(fn(hwnd, 14 /*DWMWA_CLOAKED*/, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+
+struct ForegroundProbe {
+    bool visible = false;
+    bool iconic = false;
+    bool cloaked = false;
+    bool own_process = false;
+    bool shell_window = false;
+    core::DockRect rect{};
+};
+
+std::wstring process_image_leaf_lower(DWORD pid)
+{
+    std::wstring name;
+    if (pid == 0)
+        return name;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process)
+        return name;
+    wchar_t path[1024] = {};
+    DWORD len = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+    if (QueryFullProcessImageNameW(process, 0, path, &len) && len > 0) {
+        name.assign(path, len);
+        const size_t slash = name.find_last_of(L"\\/");
+        if (slash != std::wstring::npos)
+            name = name.substr(slash + 1);
+        for (wchar_t& c : name) {
+            if (c >= L'A' && c <= L'Z')
+                c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+    }
+    CloseHandle(process);
+    return name;
+}
+
+bool process_name_is_shell(const std::wstring& name)
+{
+    static const wchar_t* const kShell[] = {
+        L"explorer.exe", L"shellexperiencehost.exe", L"startmenuexperiencehost.exe",
+        L"searchhost.exe", L"searchapp.exe", L"shellhost.exe", L"sihost.exe",
+        L"textinputhost.exe", L"lockapp.exe", L"dwm.exe", L"widgets.exe",
+        L"widgetservice.exe",
+    };
+    for (const wchar_t* shell : kShell) {
+        if (name == shell)
+            return true;
+    }
+    return false;
+}
+
+ForegroundProbe probe_foreground_window(HWND fg, HWND ignore_window)
+{
+    ForegroundProbe p;
+    if (!fg || fg == ignore_window)
+        return p;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    wchar_t cls[128] = {};
+    GetClassNameW(fg, cls, 128);
+    const std::wstring image = process_image_leaf_lower(pid);
+    p.shell_window =
+        fg == GetShellWindow() || fg == GetDesktopWindow() ||
+        core::dock_class_is_shell_overlay(cls) || process_name_is_shell(image);
+    RECT wr{};
+    if (GetWindowRect(fg, &wr))
+        p.rect = core::DockRect{ wr.left, wr.top, wr.right, wr.bottom };
+    p.visible = IsWindowVisible(fg) != FALSE;
+    p.iconic = IsIconic(fg) != FALSE;
+    p.cloaked = dock_window_cloaked(fg);
+    const std::wstring own_name = file_name(exe_path());
+    std::wstring own_lower;
+    for (wchar_t c : own_name)
+        own_lower.push_back(c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c - L'A' + L'a') : c);
+    p.own_process = pid == GetCurrentProcessId() ||
+                    (!own_lower.empty() && image == own_lower);
+    return p;
+}
+
+bool desktop_shell_raised_topmost()
+{
+    struct Ctx {
+        bool found = false;
+    } ctx;
+    auto cb = [](HWND h, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(h))
+            return TRUE;
+        wchar_t cls[64] = {};
+        if (!GetClassNameW(h, cls, 64))
+            return TRUE;
+        if (!class_equals_ci(cls, L"Progman") && !class_equals_ci(cls, L"WorkerW"))
+            return TRUE;
+        if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+            reinterpret_cast<Ctx*>(lp)->found = true;
+            return FALSE;
+        }
+        return TRUE;
+    };
+    EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
+} // namespace
+
+core::DockEnv query_dock_env(HWND ignore_window)
+{
+    core::DockEnv env;
+    // DEV sandbox: read-only observer, the dock is inert/hidden and never
+    // probes the real shell taskbar.
+    if (!suite_can_mutate()) {
+        env.enabled = false;
+        return env;
+    }
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray) {
+        // No taskbar (shell restarting / custom shell): the taskbar is not
+        // visible, so the dock hides with it instead of floating over apps.
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        env.work = core::DockRect{ work.left, work.top, work.right, work.bottom };
+        env.monitor = env.work;
+        env.taskbar_valid = false;
+        env.taskbar_visible = false;
+        const UINT dpi = GetDpiForSystem();
+        env.dpi = dpi > 0 ? static_cast<int>(dpi) : 96;
+        env.icon_metric = (24 * env.dpi + 48) / 96;
+        return env;
+    }
+
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = tray;
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd)) {
+        env.taskbar = core::DockRect{ abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom };
+        env.taskbar_valid = env.taskbar.right > env.taskbar.left && env.taskbar.bottom > env.taskbar.top;
+        switch (abd.uEdge) {
+        case ABE_LEFT: env.taskbar_edge = 1; break;
+        case ABE_TOP: env.taskbar_edge = 2; break;
+        case ABE_RIGHT: env.taskbar_edge = 3; break;
+        default: env.taskbar_edge = 0; break;
+        }
+    }
+    abd.cbSize = sizeof(abd);
+    const UINT_PTR ab_state = SHAppBarMessage(ABM_GETSTATE, &abd);
+    env.taskbar_auto_hide = (ab_state & ABS_AUTOHIDE) != 0;
+
+    HMONITOR mon = MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        env.monitor = core::DockRect{ mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right,
+                                      mi.rcMonitor.bottom };
+        env.work = core::DockRect{ mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
+    } else {
+        env.monitor = env.taskbar;
+        env.work = env.taskbar;
+    }
+    UINT dpi = GetDpiForWindow(tray);
+    if (dpi == 0)
+        dpi = GetDpiForSystem();
+    env.dpi = dpi > 0 ? static_cast<int>(dpi) : 96;
+    // Taskbar button icon metric derived from the real taskbar thickness
+    // (48px taskbar -> 24px icon at 100%, 60->30, 72->36, 96->48).
+    const int tb_w = env.taskbar.right - env.taskbar.left;
+    const int tb_h = env.taskbar.bottom - env.taskbar.top;
+    const int thickness = (env.taskbar_edge == 1 || env.taskbar_edge == 3) ? tb_w : tb_h;
+    env.icon_metric = thickness > 0 ? std::max(12, thickness / 2) : (24 * env.dpi + 48) / 96;
+
+    // Follow the real taskbar visibility: hidden Shell_TrayWnd, auto-hide
+    // slid off-monitor unless hovered/revealed, or covered by the foreground.
+    RECT tray_wr{};
+    core::DockRect tray_actual{};
+    if (GetWindowRect(tray, &tray_wr))
+        tray_actual = core::DockRect{ tray_wr.left, tray_wr.top, tray_wr.right, tray_wr.bottom };
+    // Combined shell UI / fullscreen probe: SHQueryUserNotificationState tells
+    // whether a fullscreen/D3D app has the shell busy, while the foreground
+    // window geometry + class/process exclusions confirm it is a genuine
+    // non-shell app covering the monitor. Start/Search/taskbar/Quick Settings/
+    // notification center/Task View/desktop overlays are shell windows (and
+    // Start reports QUNS_APP) and are never treated as fullscreen.
+    const HWND fg = GetForegroundWindow();
+    const ForegroundProbe fg_probe = probe_foreground_window(fg, ignore_window);
+    const bool fg_covers_monitor =
+        core::dock_window_hides_dock(fg_probe.visible, fg_probe.iconic, fg_probe.cloaked,
+                                     fg_probe.own_process, fg_probe.shell_window, fg_probe.rect,
+                                     env.monitor);
+    int quns_state = -1;
+    if (SUCCEEDED(SHQueryUserNotificationState(
+            reinterpret_cast<QUERY_USER_NOTIFICATION_STATE*>(&quns_state)))) {
+        // quns_state filled
+    } else {
+        quns_state = -1;
+    }
+    const bool quns_app = core::dock_quns_is_shell_overlay_state(quns_state);
+    env.shell_overlay = fg_probe.shell_window || quns_app;
+    env.fullscreen =
+        core::dock_fullscreen_should_hide(fg_covers_monitor, env.shell_overlay, quns_state);
+    wchar_t fg_cls[128] = {};
+    if (fg)
+        GetClassNameW(fg, fg_cls, 128);
+    const bool fg_desktop = fg == GetShellWindow() || fg == GetDesktopWindow() ||
+                            class_equals_ci(fg_cls, L"Progman") ||
+                            class_equals_ci(fg_cls, L"WorkerW");
+    env.desktop_active = fg_desktop || desktop_shell_raised_topmost();
+
+    // Clicking anywhere on the taskbar/Start/Search/tray (shell UI) changes the
+    // foreground to shell windows/surfaces; that must NEVER hide the dock.
+    // The dock follows the taskbar itself: visible whenever Shell_TrayWnd is
+    // visible (and on-monitor when auto-hide is enabled), or while a shell
+    // overlay is active (Explorer may hide/restyle the tray transiently).
+    env.taskbar_visible = core::dock_taskbar_is_visible(
+        true, IsWindowVisible(tray) != FALSE, env.taskbar_auto_hide, tray_actual, env.monitor,
+        env.shell_overlay);
+
+    // Structural measurement of the left widgets/weather area and the
+    // centered taskbar icon group. Anything uncertain leaves the dock to its
+    // floating fallback rather than risk covering the centered icons.
+    DockMeasureCtx ctx;
+    EnumChildWindows(tray, dock_measure_child, reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.has_center) {
+        env.widgets_measured = true;
+        env.center_left = ctx.center.left;
+        env.widgets_right = ctx.has_widgets ? ctx.widgets.right : env.taskbar.left;
+        if (env.center_left <= env.widgets_right || env.center_left > env.taskbar.right ||
+            env.center_left < env.taskbar.left) {
+            env.widgets_measured = false;
+        }
+    }
+    return env;
+}
+
+bool dock_host_running()
+{
+    const core::SuiteIdentity id = core::suite_identity(g_suite_dev_mode);
+    return FindWindowW(id.dock_class, nullptr) != nullptr;
+}
+
+namespace {
+bool spawn_detached(const std::wstring& command_line)
+{
+    if (command_line.empty())
+        return false;
+    std::wstring mutable_cmd = command_line;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                                   DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr,
+                                   &si, &pi);
+    if (!ok)
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+} // namespace
+
+bool start_dock_host()
+{
+    if (suite_dev_mode() || !suite_can_mutate())
+        return false;
+    if (dock_host_running())
+        return true;
+    const std::wstring cmd = core::dock_host_command_line(exe_path(), false);
+    return spawn_detached(cmd);
+}
+
+void stop_dock_host()
+{
+    const core::SuiteIdentity id = core::suite_identity(g_suite_dev_mode);
+    HWND host = FindWindowW(id.dock_class, nullptr);
+    if (host)
+        PostMessageW(host, WM_CLOSE, 0, 0);
+}
+
+bool launch_suite_page(const std::wstring& page_key, bool dev_mode)
+{
+    if (suite_dev_mode() || !suite_can_mutate())
+        return false;
+    const std::wstring exe = exe_path();
+    if (exe.empty())
+        return false;
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (!page_key.empty())
+        cmd += L" --page=" + page_key;
+    if (dev_mode)
+        cmd += L" --dev";
+    return spawn_detached(cmd);
 }
 
 } // namespace platform

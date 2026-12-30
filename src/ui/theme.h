@@ -26,6 +26,13 @@ struct Theme {
     COLORREF good = RGB(52, 211, 153);
     COLORREF warn = RGB(251, 191, 36);
     COLORREF bad = RGB(248, 113, 113);
+    // Windows 11 taskbar colors (light/dark or accent-tinted taskbar via
+    // ColorPrevalence) used by the optional Subtle/Solid dock surface and the
+    // overflow popup. The default dock surface paints nothing at all.
+    COLORREF taskbar = RGB(243, 243, 243);
+    COLORREF taskbar_edge = RGB(217, 217, 217);
+    int taskbar_alpha = 255; // legacy token kept for settings/serialization compatibility
+    int popup_alpha = 242;   // slightly translucent flyout/stack surface
 };
 
 // Follows the user's Windows light/dark setting and accent colour, unless

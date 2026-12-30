@@ -4,7 +4,20 @@
 #include <string>
 #include <vector>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include "core/catalog.h"
+#include "core/dock.h"
+
+// Posted by the dock host to the hub window after a dock-side settings change
+// (e.g. "Exit dock" persisted show_dock=0) so the hub reloads settings live.
+constexpr UINT WM_APP_DOCK_SETTINGS_CHANGED = WM_APP + 10;
 
 // Win32 integration for LightSuite: storage, registry, processes, HTTP,
 // checksums, shortcuts and the install/uninstall job steps. Blocking calls
@@ -170,6 +183,31 @@ JobResult uninstall_app(const core::AppInfo& app, const InstalledInfo& info,
 JobResult install_self_update(const core::ReleaseAsset& asset, JobCallbacks callbacks);
 // Starts a new LightSuite executable that waits for this process to exit.
 bool start_self_relaunch(const std::wstring& exe_path);
+
+// ---------------------------------------------------------------- Suite Dock
+// Writes settings.ini on a background worker (latest state wins, flushed at
+// normal process exit). The UI never blocks on disk/AV/flush latency for a
+// toggle: enqueue is a tiny serialization + condition-variable signal.
+bool save_settings_async(const core::Settings& settings);
+// Blocks until the background settings writer has flushed the latest queued
+// payload (used before spawning the dock host so it reads show_dock=1).
+void flush_settings();
+
+// Read-only snapshot of the taskbar slot used by the optional Suite Dock
+// overlay: monitor/work/taskbar rects, auto-hide, DPI, shell-overlay/desktop
+// state and the combined SHQueryUserNotificationState + fullscreen foreground
+// detection, plus the structurally measured widgets/centered-icons bounds.
+// Walled off in DEV (returns an empty, disabled snapshot). Safe on UI thread.
+core::DockEnv query_dock_env(HWND ignore_window);
+
+// Dedicated dock-host process lifecycle (taskbar-like lifetime independent
+// from the hub window/tray). Walled off in DEV. Single instance per session.
+bool dock_host_running();
+bool start_dock_host();
+void stop_dock_host();
+// Opens the hub on a page (or brings the running hub forward, same instance
+// handshake as launching LightSuite.exe from the shell). Walled off in DEV.
+bool launch_suite_page(const std::wstring& page_key, bool dev_mode);
 
 // Hub installation/readiness snapshot shown in Settings (read-only).
 struct SuiteReadiness {

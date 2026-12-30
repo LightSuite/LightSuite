@@ -17,6 +17,8 @@ struct SuiteIdentity {
     const wchar_t* main_class;      // main window class
     const wchar_t* quick_class;     // quick panel window class
     const wchar_t* splash_class;    // startup splash window class
+    const wchar_t* dock_class;      // dedicated Suite Dock host window class
+    const wchar_t* dock_mutex_name; // dock-host single-instance mutex (per session)
     const wchar_t* quick_title;     // quick panel + splash window title
     const wchar_t* tray_tip_base;   // tray tooltip before the version
     std::wstring window_title;      // "LightSuite v<ver>[ (DEV)]"
@@ -32,6 +34,9 @@ inline SuiteIdentity suite_identity(bool dev) {
     id.main_class = dev ? L"LightSuite-DEV.MainWindow" : L"LightSuite.MainWindow";
     id.quick_class = dev ? L"LightSuite-DEV.QuickPanel" : L"LightSuite.QuickPanel";
     id.splash_class = dev ? L"LightSuite-DEV.Splash" : L"LightSuite.Splash";
+    id.dock_class = dev ? L"LightSuite-DEV.SuiteDock" : L"LightSuite.SuiteDock";
+    id.dock_mutex_name = dev ? L"Local\\LightSuite-DEV.DockHost"
+                             : L"Local\\LightSuite.DockHost";
     id.quick_title = dev ? L"LightSuite (DEV)" : L"LightSuite";
     id.tray_tip_base = dev ? L"LightSuite (DEV)" : L"LightSuite";
     id.window_title = std::wstring(L"LightSuite v" LIGHTSUITE_VERSION_WIDE) +

@@ -39,6 +39,10 @@ public:
     int height() const { return h_; }
     int origin_x() const { return ox_; }
     int origin_y() const { return oy_; }
+    // Content scroll translation in physical pixels: drawing coordinates are
+    // shifted up/left by (sx, sy) and clipped to the surface. Reset to 0 for
+    // fixed chrome (headers/scrollbars).
+    void set_scroll_px(int sx, int sy) { sx_ = sx; sy_ = sy; }
     HDC dc() const { return dc_; }
     void sync_gdi() { GdiFlush(); }
 
@@ -71,6 +75,8 @@ private:
     int stride_ = 0;
     int ox_ = 0;
     int oy_ = 0;
+    int sx_ = 0;
+    int sy_ = 0;
     int dpi_ = 96;
     bool using_cache_ = false;
     bool owns_surface_ = false;

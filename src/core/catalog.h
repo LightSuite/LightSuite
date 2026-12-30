@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "dock.h"
+
 // Pure, Win32-free catalogue logic: app metadata, version comparison, release
 // JSON parsing and asset selection, plus settings (de)serialization.
 namespace core {
@@ -88,6 +90,23 @@ struct Settings {
     // -1 follows the global start_mode. Set from the app page, e.g. to keep
     // one app (LightMusic) off while the rest follow the global mode.
     int app_start_mode[static_cast<size_t>(AppId::Count)] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    // Optional Suite Dock overlay (default off).
+    bool show_dock = false;
+    // Dock arrangement: full permutation (0 = LightSuite, 1..8 = AppId + 1).
+    // order[0..dock_count-1] are assigned to the dock, the rest overflow into
+    // the dock folder; dock_count defaults to 4 (4 icons + folder for 9 items).
+    int dock_order[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    int dock_count = kDockDefaultDockCount;
+    // Dock mode: 0 = Taskbar (adaptive right-aligned left slot with floating
+    // fallback when space is insufficient, default), 1 = Floating always
+    // pinned above the system tray on exposed desktop.
+    int dock_mode = 0;
+    // Dock surface: 0 = None (transparent over the native taskbar, default),
+    // 1 = Subtle (translucent taskbar tint), 2 = Solid (opaque taskbar tint).
+    int dock_background = 0;
+    // Explicit opt-in: closing the window hides LightSuite in the tray instead
+    // of exiting. Default off (closing exits and tears down the dock/hooks).
+    bool close_to_tray = false;
 };
 
 // The mode that actually applies to an app: its per-app override when set,

@@ -37,6 +37,13 @@ public:
     // x, y and size_px are physical client pixels.
     void draw(Canvas& canvas, int resource_id, int x, int y, int size_px, bool enabled);
 
+    // Cached premultiplied BGRA pixels (size_px * size_px, top-down) for
+    // callers that composite into their own alpha buffer (Suite Dock layered
+    // window). Returns nullptr when the resource is missing or size <= 0.
+    const std::vector<uint32_t>* pixels(int resource_id, int size_px, bool enabled);
+    // Number of cached rendered icon bitmaps (bounded cache diagnostics/tests).
+    size_t cache_size() const { return rendered_.size(); }
+
 private:
     struct Image {
         std::vector<uint32_t> pixels; // premultiplied BGRA

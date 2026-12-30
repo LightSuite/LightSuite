@@ -13,6 +13,9 @@
 // across DPI/theme.
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cwchar>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -33,6 +36,7 @@
 #define private public
 #include "../ui/main_window.h"
 #undef private
+#include "../ui/dock_art.h"
 
 namespace fakes {
 struct App {
@@ -51,6 +55,7 @@ struct State {
     std::vector<std::wstring> link_sent;     // "key:cmd" or "key:cmd:arg"
     std::vector<std::wstring> shell_opened;  // "open:<path>" / "url:<url>"
     int launch_calls = 0;
+    int show_requests = 0;
     int close_calls = 0;
     int terminate_calls = 0;
     int hide_calls = 0;
@@ -94,6 +99,7 @@ std::vector<AppRuntimeState> fake_apps_runtime_states();
 int fake_app_background_caps(const core::AppInfo& app, const InstalledInfo& info);
 bool fake_launch_app(const core::AppInfo& app, const InstalledInfo& info);
 bool fake_launch_app_background(const core::AppInfo& app, const InstalledInfo& info);
+void fake_app_request_show(const core::AppInfo& app);
 bool fake_close_app(const core::AppInfo& app);
 bool fake_terminate_app(const core::AppInfo& app);
 bool fake_app_hide_window(const core::AppInfo& app);
@@ -103,6 +109,7 @@ bool fake_shell_open(const std::wstring& path);
 bool fake_shell_open_url(const std::wstring& url);
 bool fake_set_autostart(bool enabled);
 bool fake_save_settings(const core::Settings& settings);
+bool fake_save_settings_async(const core::Settings& settings);
 bool fake_read_release_cache(const std::wstring& repo, int max_age_seconds, std::string& out);
 void fake_write_release_cache(const std::wstring& repo, const std::string& json);
 bool fake_http_get_text(const std::wstring& url, std::string& out, std::wstring& error);
@@ -120,6 +127,7 @@ SuiteReadiness fake_inspect_suite_readiness();
 #define app_background_caps fake_app_background_caps
 #define launch_app fake_launch_app
 #define launch_app_background fake_launch_app_background
+#define app_request_show fake_app_request_show
 #define close_app fake_close_app
 #define terminate_app fake_terminate_app
 #define app_hide_window fake_app_hide_window
@@ -129,6 +137,7 @@ SuiteReadiness fake_inspect_suite_readiness();
 #define shell_open_url fake_shell_open_url
 #define set_autostart fake_set_autostart
 #define save_settings fake_save_settings
+#define save_settings_async fake_save_settings_async
 #define read_release_cache fake_read_release_cache
 #define write_release_cache fake_write_release_cache
 #define http_get_text fake_http_get_text
@@ -149,6 +158,7 @@ SuiteReadiness fake_inspect_suite_readiness();
 #undef app_background_caps
 #undef launch_app
 #undef launch_app_background
+#undef app_request_show
 #undef close_app
 #undef terminate_app
 #undef app_hide_window
@@ -157,6 +167,7 @@ SuiteReadiness fake_inspect_suite_readiness();
 #undef shell_open
 #undef shell_open_url
 #undef set_autostart
+#undef save_settings_async
 #undef save_settings
 #undef read_release_cache
 #undef write_release_cache
@@ -275,6 +286,11 @@ bool fake_launch_app_background(const core::AppInfo& app, const InstalledInfo&)
     s.apps[static_cast<size_t>(app.id)].running = true;
     return s.launch_ok;
 }
+void fake_app_request_show(const core::AppInfo& app)
+{
+    (void)app;
+    fakes::state().show_requests++;
+}
 bool fake_close_app(const core::AppInfo& app)
 {
     fakes::State& s = fakes::state();
@@ -331,6 +347,12 @@ bool fake_save_settings(const core::Settings& settings)
     s.save_settings_calls++;
     s.saved_settings = settings;
     return true;
+}
+bool fake_save_settings_async(const core::Settings& settings)
+{
+    // Windowless harness: record the enqueue synchronously so flows can
+    // assert persistence without a real background writer thread.
+    return fake_save_settings(settings);
 }
 bool fake_read_release_cache(const std::wstring& repo, int max_age_seconds, std::string& out)
 {
@@ -439,6 +461,9 @@ struct ScreenCase {
 
 alignas(MainWindow) unsigned char g_storage[sizeof(MainWindow)];
 MainWindow* g_win = nullptr;
+const wchar_t* g_dock_case = L"1080";
+int g_render_client_w = 0;
+int g_render_client_h = 0;
 ULONG_PTR g_gdiplus_token = 0;
 
 template <typename T>
@@ -551,6 +576,15 @@ void reset_state()
     w.startup_wait_.fill(false);
     w.hover_ = MainWindow::Key{};
     w.pressed_ = MainWindow::Key{};
+    w.dropdown_open_app_ = -1;
+    w.dropdown_active_ = 0;
+    w.settings_focus_app_ = -1;
+    w.settings_expander_open_ = false;
+    w.settings_scroll_ = 0;
+    w.settings_scroll_drag_ = false;
+    w.settings_scroll_drag_offset_ = 0;
+    w.settings_tip_hwnd_ = nullptr;
+    w.settings_tips_added_ = 0;
     w.quick_hover_ = MainWindow::Key{};
     w.quick_pressed_ = MainWindow::Key{};
     w.drag_slider_ = -1;
@@ -584,6 +618,164 @@ void reset_state()
     w.link_force_read_.fill(false);
     w.hidden_idle_ticks_ = 0;
     w.poll_timer_ms_ = 0;
+    w.dock_enabled_ = false;
+    w.dock_last_toggle_ms_ = 0.0;
+    w.dock_last_toggle_save_ms_ = 0.0;
+    w.dock_last_toggle_sync_ms_ = 0.0;
+    w.dock_last_toggle_ui_ms_ = 0.0;
+}
+
+// Suite Dock render cases: physical monitor/taskbar environments mirroring
+// the measured Windows 11 taskbar slot at each resolution class.
+core::DockEnv dock_render_env(const wchar_t* name, int ui_dpi)
+{
+    core::DockEnv env;
+    env.enabled = true;
+    env.taskbar_edge = 0;
+    env.taskbar_valid = true;
+    env.dock_count = core::kDockDefaultDockCount;
+    const bool overflow_case = wcscmp(name, L"overflow") == 0 ||
+                               wcscmp(name, L"overflow-open") == 0 ||
+                               wcscmp(name, L"drag-folder") == 0;
+    if (overflow_case)
+        env.dock_count = 4; // keep 5 hidden apps to render the folder popup/badge
+    if (wcscmp(name, L"1080") == 0 || wcscmp(name, L"no-background") == 0 ||
+        wcscmp(name, L"drag") == 0 || wcscmp(name, L"drag-folder") == 0 ||
+        wcscmp(name, L"subtle") == 0 || wcscmp(name, L"solid") == 0 ||
+        wcscmp(name, L"overflow") == 0 || wcscmp(name, L"overflow-open") == 0 ||
+        wcscmp(name, L"six") == 0 || wcscmp(name, L"hover-reset") == 0 ||
+        wcscmp(name, L"few-icons") == 0 || wcscmp(name, L"many-icons") == 0 ||
+        wcscmp(name, L"floating") == 0 || wcscmp(name, L"floating-mode") == 0) {
+        const int dpi = ui_dpi; // 96 in the lean render, 144 in the full matrix
+        const double sc = dpi / 96.0;
+        const int tb_h = static_cast<int>(std::lround(48 * sc));
+        env.dpi = dpi;
+        env.icon_metric = static_cast<int>(std::lround(24 * sc));
+        env.monitor = core::DockRect{ 0, 0, 1920, 1080 };
+        env.taskbar = core::DockRect{ 0, 1080 - tb_h, 1920, 1080 };
+        env.work = core::DockRect{ 0, 0, 1920, 1080 - tb_h };
+        env.widgets_measured = true;
+        env.widgets_right = static_cast<int>(std::lround(220 * sc));
+        env.center_left = static_cast<int>(std::lround(760 * sc));
+        if (wcscmp(name, L"six") == 0)
+            env.dock_count = core::kDockMaxVisible;
+        if (wcscmp(name, L"many-icons") == 0)
+            env.center_left = static_cast<int>(std::lround(430 * sc));
+        if (wcscmp(name, L"floating") == 0)
+            env.center_left = static_cast<int>(std::lround(300 * sc));
+        if (wcscmp(name, L"floating-mode") == 0)
+            env.dock_mode = static_cast<int>(core::DockMode::Floating);
+    } else if (wcscmp(name, L"2k") == 0) {
+        env.dpi = 96;
+        env.icon_metric = 24;
+        env.monitor = core::DockRect{ 0, 0, 2560, 1440 };
+        env.taskbar = core::DockRect{ 0, 1392, 2560, 1440 };
+        env.work = core::DockRect{ 0, 0, 2560, 1392 };
+        env.widgets_measured = true;
+        env.widgets_right = 220;
+        env.center_left = 1080;
+    } else if (wcscmp(name, L"4k") == 0) {
+        const int dpi = ui_dpi * 2; // 200% scaling on a 4K panel (192 dpi)
+        const double sc = dpi / 96.0;
+        const int tb_h = static_cast<int>(std::lround(48 * sc));
+        env.dpi = dpi;
+        env.icon_metric = static_cast<int>(std::lround(24 * sc));
+        env.monitor = core::DockRect{ 0, 0, 3840, 2160 };
+        env.taskbar = core::DockRect{ 0, 2160 - tb_h, 3840, 2160 };
+        env.work = core::DockRect{ 0, 0, 3840, 2160 - tb_h };
+        env.widgets_measured = true;
+        env.widgets_right = static_cast<int>(std::lround(220 * sc));
+        env.center_left = static_cast<int>(std::lround(760 * sc));
+    } else { // notebook: 1366x768 @ 150% -> adaptive 3 visible icons + overflow folder
+        env.dpi = 144;
+        env.icon_metric = 36;
+        env.monitor = core::DockRect{ 0, 0, 1366, 768 };
+        env.taskbar = core::DockRect{ 0, 696, 1366, 768 };
+        env.work = core::DockRect{ 0, 0, 1366, 696 };
+        env.widgets_measured = true;
+        env.widgets_right = 255;
+        env.center_left = 533;
+    }
+    return env;
+}
+
+DockPaintState dock_render_state(const wchar_t* name, int ui_dpi)
+{
+    DockPaintState st;
+    st.layout = core::compute_dock_layout(dock_render_env(name, ui_dpi));
+    const core::DockArrangement arr = core::dock_default_arrangement();
+    const int visible = st.layout.visible_count;
+    const int overflow_count = core::kDockItemCount - visible;
+    auto fill_item = [](DockPaintItem& pi, int item) {
+        if (item == 0) {
+            pi.resource_id = AppIcons::kSuite;
+            pi.installed = true;
+            pi.running = false;
+        } else {
+            const int app = item - 1;
+            const auto& a = g_win->apps_[static_cast<size_t>(app)];
+            pi.resource_id = AppIcons::app_resource(app);
+            pi.installed = a.installed.installed;
+            pi.running = a.installed.running;
+            pi.window_visible = a.window_visible;
+        }
+    };
+    for (int slot = 0; slot < visible; ++slot)
+        fill_item(st.items[slot], arr.order[static_cast<size_t>(slot)]);
+    for (int i = 0; i < overflow_count; ++i)
+        fill_item(st.overflow_items[i], arr.order[static_cast<size_t>(visible + i)]);
+    st.overflow_count = overflow_count;
+    st.background = 0; // default: transparent over the taskbar
+    if (wcscmp(name, L"subtle") == 0)
+        st.background = 1;
+    else if (wcscmp(name, L"solid") == 0)
+        st.background = 2;
+    if (wcscmp(name, L"overflow") == 0) {
+        st.folder_open = true;
+        st.overflow_t = 0.55; // mid upward-slide/fade animation frame
+        st.hover_overflow = 1;
+    } else if (wcscmp(name, L"overflow-open") == 0) {
+        st.folder_open = true;
+        st.overflow_t = 1.0;
+        st.hover_overflow = 1;
+    } else if (wcscmp(name, L"drag") == 0) {
+        st.dragging = true;
+        st.drag_slot = 2; // drop target highlight between icons
+        st.drag_ghost = true;
+        st.drag_ghost_item = st.items[1];
+    } else if (wcscmp(name, L"drag-folder") == 0) {
+        // Dragging an overflow item downward onto dock slot 2: live ghost +
+        // exact insertion slot highlight while the popup stays open.
+        st.dragging = true;
+        st.drag_slot = 2;
+        st.folder_open = true;
+        st.overflow_t = 1.0;
+        st.overflow_count = overflow_count;
+        st.drag_ghost = true;
+        st.drag_ghost_item = st.overflow_items[0];
+        st.drag_ghost_x = 0;
+        st.drag_ghost_y = 0;
+    } else if (wcscmp(name, L"hover-reset") == 0) {
+        st.hover_slot = -1; // post-context-menu hover reset frame (no magnification)
+        st.hover_t = 0.0;
+    } else if (wcscmp(name, L"notebook") != 0) {
+        st.hover_slot = 1; // dock hover magnification (1.3x ease-out)
+        st.hover_t = 1.0;
+    }
+    st.paint_rect = core::dock_paint_rect(
+        st.layout, st.overflow_t > 0.0 ? st.overflow_count : 0, st.overflow_t);
+    if (st.dragging && st.drag_ghost) {
+        const int ox = st.layout.window.left - st.paint_rect.left;
+        const int oy = st.layout.window.top - st.paint_rect.top;
+        if (wcscmp(name, L"drag-folder") == 0) {
+            st.drag_ghost_x = ox + st.layout.slot_x[2] + st.layout.sizes.icon / 2 + 6;
+            st.drag_ghost_y = oy + st.layout.height - 8;
+        } else {
+            st.drag_ghost_x = ox + st.layout.slot_x[2] + st.layout.sizes.icon / 2 + 6;
+            st.drag_ghost_y = oy + st.layout.height - 8;
+        }
+    }
+    return st;
 }
 
 void fake_install(int idx, const wchar_t* version, bool running, bool window_visible, int caps = 2);
@@ -613,8 +805,26 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
     reset_state();
     auto& w = *g_win;
 
+    auto set_resize = [&](int width, int height) {
+        w.client_w_ = width;
+        w.client_h_ = height;
+        g_render_client_w = width;
+        g_render_client_h = height;
+    };
     if (wcscmp(screen, L"home") == 0) {
-        if (wcscmp(name, L"normal") == 0) {
+        if (wcscmp(name, L"small") == 0) {
+            set_resize(800, 640);
+            base_mixed();
+        } else if (wcscmp(name, L"laptop") == 0) {
+            set_resize(1366, 768);
+            base_mixed();
+        } else if (wcscmp(name, L"fhd") == 0) {
+            set_resize(1600, 900);
+            base_mixed();
+        } else if (wcscmp(name, L"large") == 0) {
+            set_resize(1920, 1080);
+            base_mixed();
+        } else if (wcscmp(name, L"normal") == 0) {
             base_mixed();
         } else if (wcscmp(name, L"empty") == 0) {
             // Nothing installed, no release data: hero offers "Retry check".
@@ -667,7 +877,23 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
     }
 
     if (wcscmp(screen, L"app") == 0) {
-        if (wcscmp(name, L"apm-linked") == 0) {
+        if (wcscmp(name, L"small") == 0 || wcscmp(name, L"large") == 0) {
+            set_resize(wcscmp(name, L"small") == 0 ? 800 : 1600,
+                       wcscmp(name, L"small") == 0 ? 640 : 900);
+            w.page_ = MainWindow::Page::App;
+            w.page_app_ = 0;
+            set_installed(0, L"1.4.2", true, true);
+            set_release(0, L"1.4.2", L"1.4.2", 4200000);
+            link_begin(0);
+            link_int(0, "apm", 8421);
+            link_int(0, "session", 1);
+            link_int(0, "paused", 0);
+            link_int(0, "overlay", 1);
+            link_int(0, "cpu_temp_deci", 575);
+            link_int(0, "gpu_temp_deci", -1);
+            link_int(0, "sensor_state", 1);
+            link_int(0, "elevated", 0);
+        } else if (wcscmp(name, L"apm-linked") == 0) {
             w.page_ = MainWindow::Page::App;
             w.page_app_ = 0;
             set_installed(0, L"1.4.2", true, true);
@@ -898,7 +1124,13 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
     }
 
     if (wcscmp(screen, L"settings") == 0) {
-        if (wcscmp(name, L"normal") == 0) {
+        if (wcscmp(name, L"small") == 0 || wcscmp(name, L"large") == 0) {
+            set_resize(wcscmp(name, L"small") == 0 ? 800 : 1600,
+                       wcscmp(name, L"small") == 0 ? 640 : 900);
+            w.page_ = MainWindow::Page::Settings;
+            base_mixed();
+            set_suite_release(LIGHTSUITE_VERSION_WIDE);
+        } else if (wcscmp(name, L"normal") == 0) {
             w.page_ = MainWindow::Page::Settings;
             base_mixed();
             set_suite_release(LIGHTSUITE_VERSION_WIDE);
@@ -912,6 +1144,14 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
             fakes::state().suite_all_users = false;
             fakes::state().suite_data_ready = false;
             set_suite_release(LIGHTSUITE_VERSION_WIDE);
+        } else if (wcscmp(name, L"mode-menu") == 0) {
+            w.page_ = MainWindow::Page::Settings;
+            base_mixed();
+            set_suite_release(LIGHTSUITE_VERSION_WIDE);
+            w.settings_expander_open_ = true;
+            w.dropdown_open_app_ = 0;
+            w.dropdown_active_ = 0;
+            w.settings_focus_app_ = 0;
         } else {
             return false;
         }
@@ -946,6 +1186,25 @@ bool apply_case(const wchar_t* screen, const wchar_t* name)
         return true;
     }
 
+    if (wcscmp(screen, L"dock") == 0) {
+        if (wcscmp(name, L"1080") != 0 && wcscmp(name, L"no-background") != 0 &&
+            wcscmp(name, L"2k") != 0 && wcscmp(name, L"4k") != 0 &&
+            wcscmp(name, L"notebook") != 0 && wcscmp(name, L"overflow") != 0 &&
+            wcscmp(name, L"overflow-open") != 0 && wcscmp(name, L"drag") != 0 &&
+            wcscmp(name, L"drag-folder") != 0 && wcscmp(name, L"subtle") != 0 &&
+            wcscmp(name, L"solid") != 0 && wcscmp(name, L"six") != 0 &&
+            wcscmp(name, L"hover-reset") != 0 && wcscmp(name, L"few-icons") != 0 &&
+            wcscmp(name, L"many-icons") != 0 && wcscmp(name, L"floating") != 0 &&
+            wcscmp(name, L"floating-mode") != 0)
+            return false;
+        g_dock_case = name;
+        base_mixed();
+        w.settings_.show_dock = true;
+        w.recompute_update_flags();
+        w.rebuild_hot();
+        return true;
+    }
+
     return false;
 }
 
@@ -957,7 +1216,11 @@ int screen_w(const wchar_t* screen)
         return g_win->S(348);
     if (wcscmp(screen, L"splash") == 0)
         return g_win->S(420);
-    return g_win->S(960);
+    if (wcscmp(screen, L"dock") == 0) {
+        const DockPaintState st = dock_render_state(g_dock_case, g_win->dpi_);
+        return std::max(1, core::dock_rect_w(st.paint_rect));
+    }
+    return g_win->S(g_win->client_w_);
 }
 
 int screen_h(const wchar_t* screen)
@@ -968,7 +1231,11 @@ int screen_h(const wchar_t* screen)
     }
     if (wcscmp(screen, L"splash") == 0)
         return g_win->S(156);
-    return g_win->S(kClientH);
+    if (wcscmp(screen, L"dock") == 0) {
+        const DockPaintState st = dock_render_state(g_dock_case, g_win->dpi_);
+        return std::max(1, core::dock_rect_h(st.paint_rect));
+    }
+    return g_win->S(g_win->client_h_);
 }
 
 void paint_screen(HDC dc, const wchar_t* screen, int w, int h)
@@ -979,6 +1246,26 @@ void paint_screen(HDC dc, const wchar_t* screen, int w, int h)
     }
     if (wcscmp(screen, L"splash") == 0) {
         g_win->paint_splash(dc, w, h, nullptr);
+        return;
+    }
+    if (wcscmp(screen, L"dock") == 0) {
+        const DockPaintState st = dock_render_state(g_dock_case, g_win->dpi_);
+        if (st.layout.placement == core::DockPlacement::Hidden ||
+            core::dock_rect_w(st.paint_rect) <= 0)
+            return;
+        Canvas c;
+        if (!c.begin(dc, w, h, g_win->theme_.bg, st.layout.sizes.dpi))
+            return;
+        // Native Windows 11 taskbar mock behind the dock: default background
+        // is None (transparent), so the taskbar itself must show through with
+        // only icons/hover/drag highlights visible; subtle/solid paint a tint.
+        const COLORREF taskbar_mock =
+            blend_color(g_win->theme_.taskbar, g_win->theme_.accent, 0.06);
+        c.fill_rect(0, 0, w, h, taskbar_mock);
+        // Taskbar top hairline (the dock row sits inside the taskbar band).
+        c.fill_rect(0, 0, w, 1, blend_color(taskbar_mock, g_win->theme_.text, 0.10));
+        paint_dock_canvas(c, st, g_win->theme_, g_win->icons_, 0, 0);
+        c.end(0, 0);
         return;
     }
     g_win->paint(dc, w, h, nullptr);
@@ -1120,8 +1407,13 @@ bool init_fake_state(int dark, int dpi)
     place_new(&w.suite_release_message_);
     place_new(&w.suite_install_error_);
     place_new(&w.cached_controls_);
+    place_new(&w.settings_tip_texts_);
     w.theme_ = load_theme(dark ? 2 : 1);
     w.dpi_ = dpi;
+    w.client_w_ = 960;
+    w.client_h_ = 698;
+    g_render_client_w = 0;
+    g_render_client_h = 0;
     w.fonts_ = make_suite_fonts(dpi);
     if (w.fonts_.body.face.empty() || w.fonts_.page_title.face.empty() || w.fonts_.icons.face.empty()) {
         std::printf("RENDER_FAIL fonts\n");
@@ -1214,7 +1506,8 @@ const ScreenCase kCases[] = {
     { L"home", L"normal" },     { L"home", L"empty" },       { L"home", L"updates" },
     { L"home", L"checking" },   { L"home", L"progress" },    { L"home", L"progress-extreme" },
     { L"home", L"progress-indeterminate" },                  { L"home", L"error" },
-    { L"home", L"long" },
+    { L"home", L"long" },       { L"home", L"small" },       { L"home", L"laptop" },
+    { L"home", L"fhd" },        { L"home", L"large" },
     { L"app", L"apm-linked" },  { L"app", L"apo-linked" },   { L"app", L"monitor-linked" },
     { L"app", L"music-linked" }, { L"app", L"cleaner-linked" },
     { L"app", L"taskmgr-linked" }, { L"app", L"taskmgr-unlinked" },
@@ -1223,12 +1516,20 @@ const ScreenCase kCases[] = {
     { L"app", L"confirm-uninstall" }, { L"app", L"confirm-reset" }, { L"app", L"error" },
     { L"app", L"long" },
     { L"app", L"confirm-apm-reset" }, { L"app", L"apm-install-pill" },
+    { L"app", L"small" }, { L"app", L"large" },
     { L"app", L"confirm-apo-discard" }, { L"app", L"apo-unlinked" },
     { L"app", L"confirm-cleaner-boost" }, { L"app", L"cleaner-busy" },
     { L"app", L"music-unlinked" },
     { L"settings", L"normal" }, { L"settings", L"update" }, { L"settings", L"portable" },
+    { L"settings", L"mode-menu" }, { L"settings", L"small" }, { L"settings", L"large" },
     { L"quick", L"normal" },    { L"quick", L"progress" },   { L"quick", L"empty" },
     { L"splash", L"normal" },
+    { L"dock", L"1080" },       { L"dock", L"no-background" }, { L"dock", L"2k" },
+    { L"dock", L"4k" },         { L"dock", L"notebook" },      { L"dock", L"overflow" },
+    { L"dock", L"overflow-open" }, { L"dock", L"drag" },       { L"dock", L"drag-folder" },
+    { L"dock", L"subtle" },     { L"dock", L"solid" },         { L"dock", L"six" },
+    { L"dock", L"hover-reset" }, { L"dock", L"few-icons" },     { L"dock", L"many-icons" },
+    { L"dock", L"floating" },   { L"dock", L"floating-mode" },
 };
 
 int run_all(const std::wstring& out_dir, const wchar_t* only_screen, bool full)
@@ -1408,6 +1709,38 @@ bool click_hot(MainWindow::Action action, int arg, const wchar_t* flow, const st
     if (!hit)
         return false;
     // Mirror WM_LBUTTONDOWN -> WM_LBUTTONUP: same key at press and release.
+    g_win->hover_ = k;
+    g_win->pressed_ = k;
+    const MainWindow::Key up = g_win->find_hot(g_win->S(lx), g_win->S(ly));
+    MainWindow::Hot copy{};
+    bool found = false;
+    for (auto it = g_win->hots_.rbegin(); it != g_win->hots_.rend(); ++it) {
+        if (it->action == k.action && it->arg == k.arg) {
+            copy = *it;
+            found = true;
+            break;
+        }
+    }
+    g_win->pressed_ = MainWindow::Key{};
+    if (found && up == k)
+        g_win->activate(copy);
+    return found && up == k;
+}
+
+// Click at exact logical client coordinates through the real Open-dropdown
+// click precheck (settings_menu_press) + hot hit-test + activate path.
+bool click_logical_at(int lx, int ly, const wchar_t* flow, const std::wstring& id)
+{
+    if (g_win->settings_menu_press(lx, ly)) {
+        flow_assert(flow, id + L".dismiss_consumed", true,
+                    L"outside click closed dropdown and was consumed");
+        return true;
+    }
+    const MainWindow::Key k = g_win->find_hot(g_win->S(lx), g_win->S(ly));
+    if (!k.valid()) {
+        flow_assert(flow, id + L".hit", false, L"no hot at click coords");
+        return false;
+    }
     g_win->hover_ = k;
     g_win->pressed_ = k;
     const MainWindow::Key up = g_win->find_hot(g_win->S(lx), g_win->S(ly));
@@ -2415,27 +2748,560 @@ void flow_settings_toggles_modes()
     flow_assert(f, L"github.opened", !fakes::state().shell_opened.empty() &&
                                          fakes::state().shell_opened.back() == L"url:https://github.com/LightSuite",
                 L"GitHub Open -> shell_open_url");
-    flow_png(f, L"02_after", L"main");
+    // Close to tray: explicit toggle in Startup, default off, persisted live.
+    const int saves_ct = fakes::state().save_settings_calls;
+    flow_assert(f, L"close_tray.default_off",
+                !g_win->settings_.close_to_tray &&
+                    has_hot(MainWindow::Action::ToggleCloseToTray, 0),
+                L"Close to tray defaults off and lives in the Startup card");
+    click_hot(MainWindow::Action::ToggleCloseToTray, 0, f, L"close_tray_on");
+    flow_assert(f, L"close_tray.on",
+                g_win->settings_.close_to_tray && fakes::state().saved_settings.close_to_tray &&
+                    fakes::state().save_settings_calls == saves_ct + 1,
+                L"Close to tray on -> persisted close_to_tray=1");
+    flow_png(f, L"02_close_tray_on", L"main");
+    click_hot(MainWindow::Action::ToggleCloseToTray, 0, f, L"close_tray_off");
+    flow_assert(f, L"close_tray.off",
+                !g_win->settings_.close_to_tray && !fakes::state().saved_settings.close_to_tray &&
+                    fakes::state().save_settings_calls == saves_ct + 2,
+                L"Close to tray off -> persisted close_to_tray=0");
+    flow_png(f, L"03_after", L"main");
 }
 
 void flow_settings_overrides()
 {
     const wchar_t* f = L"settings_overrides";
     flow_begin();
+    for (int app = 0; app < MainWindow::kAppCount; ++app) {
+        fake_install(app, L"1.0.0", false, false);
+        g_win->settings_.app_start_mode[static_cast<size_t>(app)] = -1;
+    }
+    g_win->settings_.start_mode = core::StartMode::Off;
     sync_state();
     click_hot(MainWindow::Action::NavSettings, 0, f, L"nav");
-    const int expected[4] = { -1, 0, 1, 2 }; // choice 0=Auto(-1), 1=Silent(0), 2=Minimized(1), 3=Off(2)
+    // Expander is collapsed by default; only installed apps appear when open.
+    MainWindow::SettingsLayout lay = g_win->settings_layout();
+    flow_assert(f, L"expander.collapsed_default",
+                !g_win->settings_expander_open_ && lay.installed_count == 8 &&
+                    lay.customized_count == 0 && has_hot(MainWindow::Action::ToggleCustomizeApps, 0) &&
+                    !has_hot(MainWindow::Action::OpenAppStartMode, 0) &&
+                    !has_hot(MainWindow::Action::SetAppStartMode, 0),
+                L"8 installed apps, expander closed, summary all default, no dropdown hots");
+    click_hot(MainWindow::Action::ToggleCustomizeApps, 0, f, L"expander_open");
+    bool all_rows = g_win->settings_expander_open_;
+    for (int app = 0; app < MainWindow::kAppCount; ++app)
+        all_rows = all_rows && has_hot(MainWindow::Action::OpenAppStartMode, app);
+    flow_assert(f, L"expander.rows_installed_scroll",
+                all_rows && !has_hot(MainWindow::Action::OpenAppStartMode, 8) &&
+                    !has_hot(MainWindow::Action::ResetAppStartModes, 0) &&
+                    g_win->settings_scroll_ > 0,
+                L"one row per installed app, Reset all hidden until customized, auto-scrolls");
+    // Queue tap opens the one-line popup to the RIGHT and ensures it is visible.
+    click_hot(MainWindow::Action::OpenAppStartMode, 0, f, L"app0_open_menu");
+    lay = g_win->settings_layout();
+    const int scr = g_win->settings_scroll_;
+    flow_assert(f, L"dropdown.popup_open",
+                g_win->dropdown_open_app_ == 0 && lay.menu_open &&
+                    lay.menu.left >= lay.app_ctl[0].right &&
+                    static_cast<int>(lay.menu.top) - scr >= lay.viewport_top &&
+                    static_cast<int>(lay.menu.bottom) - scr <= lay.viewport_bottom &&
+                    has_hot(MainWindow::Action::SetAppStartMode, 0) &&
+                    has_hot(MainWindow::Action::SetAppStartMode, 1) &&
+                    has_hot(MainWindow::Action::SetAppStartMode, 2) &&
+                    has_hot(MainWindow::Action::SetAppStartMode, 3) &&
+                    !has_hot(MainWindow::Action::SetAppStartMode, 4),
+                L"popup opens to the right of the control, fully on-screen, 4 one-line items");
+    flow_png(f, L"00_dropdown_open", L"main");
+    // Clicking the open dropdown again toggles it closed without changing the mode.
+    const int saves_menu = fakes::state().save_settings_calls;
+    click_hot(MainWindow::Action::OpenAppStartMode, 0, f, L"app0_toggle_closed");
+    flow_assert(f, L"dropdown.toggle_closed",
+                g_win->dropdown_open_app_ == -1 && fakes::state().save_settings_calls == saves_menu &&
+                    g_win->settings_.app_start_mode[0] == -1 && !has_hot(MainWindow::Action::SetAppStartMode, 0),
+                L"second click on the control closes the popup without saving");
+    // Default (global) + Silent / Minimized / Off cycles.
+    const int expected[4] = { -1, 0, 1, 2 }; // 0=Default(-1), 1=Silent, 2=Minimized, 3=Off
     for (int choice : { 1, 2, 3, 0 }) {
+        click_hot(MainWindow::Action::OpenAppStartMode, 0, f,
+                  L"app0_open_" + std::to_wstring(choice));
         click_hot(MainWindow::Action::SetAppStartMode, choice, f, L"app0_choice" + std::to_wstring(choice));
         flow_assert(f, L"app0.choice" + std::to_wstring(choice),
-                    g_win->settings_.app_start_mode[0] == expected[choice], L"per-app override stored");
+                    g_win->settings_.app_start_mode[0] == expected[choice] &&
+                        g_win->dropdown_open_app_ == -1,
+                    L"per-app override stored, popup closed");
     }
+    flow_assert(f, L"reset.hidden_when_default", !has_hot(MainWindow::Action::ResetAppStartModes, 0),
+                L"Reset all only appears when an app is customized");
+    click_hot(MainWindow::Action::OpenAppStartMode, 1, f, L"app1_open");
     click_hot(MainWindow::Action::SetAppStartMode, 1 * 4 + 3, f, L"app1_off");
     flow_assert(f, L"app1.off", g_win->settings_.app_start_mode[1] == 2, L"app 1 override Off");
+    click_hot(MainWindow::Action::OpenAppStartMode, 2, f, L"app2_open");
     click_hot(MainWindow::Action::SetAppStartMode, 2 * 4 + 3, f, L"app2_off");
-    flow_assert(f, L"app2.off", g_win->settings_.app_start_mode[2] == 2, L"app 2 override Off");
+    flow_assert(f, L"app2.off", g_win->settings_.app_start_mode[2] == 2 &&
+                                    has_hot(MainWindow::Action::ResetAppStartModes, 0),
+                L"app 2 override Off; Reset all appears");
     flow_assert(f, L"settings.saved", fakes::state().save_settings_calls == 6, L"every override saved");
     flow_png(f, L"01_overrides", L"main");
+    click_hot(MainWindow::Action::ResetAppStartModes, 0, f, L"reset_all");
+    bool all_default = true;
+    for (int app = 0; app < MainWindow::kAppCount; ++app)
+        all_default = all_default && g_win->settings_.app_start_mode[app] == -1;
+    flow_assert(f, L"reset.all_default",
+                all_default && fakes::state().saved_settings.app_start_mode[1] == -1 &&
+                    fakes::state().save_settings_calls == 7 &&
+                    !has_hot(MainWindow::Action::ResetAppStartModes, 0),
+                L"Reset all clears every override, persists once, hides Reset");
+}
+
+void flow_settings_dropdowns()
+{
+    const wchar_t* f = L"settings_dropdowns";
+    flow_begin();
+    for (int app = 0; app < MainWindow::kAppCount; ++app) {
+        fake_install(app, L"1.0.0", false, false);
+        g_win->settings_.app_start_mode[static_cast<size_t>(app)] = -1;
+    }
+    g_win->settings_.start_mode = core::StartMode::Silent;
+    sync_state();
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav");
+    click_hot(MainWindow::Action::ToggleCustomizeApps, 0, f, L"expander");
+
+    const int expected[4] = { -1, 0, 1, 2 };
+    const wchar_t* expected_label[4] = { L"Default (Silent)", L"Silent", L"Minimized", L"Off" };
+    std::unordered_set<int> scrolls_seen;
+    bool all_ok = true;
+    bool all_menu_geom = true;
+    bool all_labels = true;
+    bool all_effective = true;
+    int saves_before_loop = fakes::state().save_settings_calls;
+    for (int app = 0; app < MainWindow::kAppCount; ++app) {
+        for (int choice = 0; choice < 4; ++choice) {
+            // Vary the scroll offset before opening each app/option dropdown.
+            g_win->set_settings_scroll((app * 41 + choice * 97) % 420);
+            MainWindow::SettingsLayout pre = g_win->settings_layout();
+            g_win->ensure_settings_visible(pre.app_row[static_cast<size_t>(app)].top,
+                                          pre.app_row[static_cast<size_t>(app)].bottom);
+            scrolls_seen.insert(g_win->settings_scroll_);
+            pre = g_win->settings_layout();
+            const RECT ctlv = g_win->settings_viewport_rect(
+                pre.app_ctl[static_cast<size_t>(app)]);
+            const int ox = (ctlv.left + ctlv.right) / 2;
+            const int oy = (ctlv.top + ctlv.bottom) / 2;
+            const std::wstring open_id =
+                L"app" + std::to_wstring(app) + L"_open" + std::to_wstring(choice);
+            click_logical_at(ox, oy, f, open_id);
+            const MainWindow::SettingsLayout ml = g_win->settings_layout();
+            const int scroll = g_win->settings_scroll_;
+            const bool opened = g_win->dropdown_open_app_ == app && ml.menu_open &&
+                                ml.menu_app == app;
+            const bool geom = ml.menu.left >= ml.app_ctl[static_cast<size_t>(app)].right &&
+                              static_cast<int>(ml.menu.top) - scroll >= ml.viewport_top &&
+                              static_cast<int>(ml.menu.bottom) - scroll <= ml.viewport_bottom;
+            const std::wstring option_id =
+                L"app" + std::to_wstring(app) + L"_choice" + std::to_wstring(choice);
+            if (!opened || !geom) {
+                flow_assert(f, option_id + L".open", false,
+                            L"dropdown did not open visible to the right of control");
+            }
+            const int cx = (ml.item[choice].left + ml.item[choice].right) / 2;
+            const int cy = (ml.item[choice].top + ml.item[choice].bottom) / 2 - scroll;
+            const bool contains = g_win->settings_menu_contains_logical(cx, cy);
+            const MainWindow::Key key_at = g_win->find_hot(g_win->S(cx), g_win->S(cy));
+            const bool hit = key_at.action == MainWindow::Action::SetAppStartMode &&
+                             key_at.arg == app * 4 + choice;
+            click_logical_at(cx, cy, f, option_id);
+            const wchar_t* label = expected_label[choice];
+            const core::StartMode eff =
+                expected[choice] < 0 ? core::StartMode::Silent
+                                     : static_cast<core::StartMode>(expected[choice]);
+            const bool applied =
+                g_win->settings_.app_start_mode[static_cast<size_t>(app)] == expected[choice] &&
+                fakes::state().saved_settings.app_start_mode[static_cast<size_t>(app)] ==
+                    expected[choice] &&
+                g_win->dropdown_open_app_ == -1 &&
+                !g_win->settings_menu_contains_logical(cx, cy) &&
+                !has_hot(MainWindow::Action::SetAppStartMode, app * 4 + choice);
+            const std::wstring label_text =
+                app_mode_control_label(g_win->settings_, app);
+            const bool label_ok = label_text == label;
+            const bool eff_ok =
+                core::effective_start_mode(g_win->settings_, static_cast<core::AppId>(app)) == eff;
+            all_ok = all_ok && opened && geom && contains && hit && applied;
+            all_menu_geom = all_menu_geom && geom && contains && hit;
+            all_labels = all_labels && label_ok;
+            all_effective = all_effective && eff_ok;
+        }
+    }
+    flow_assert(f, L"dropdown.all_apps_all_options", all_ok && scrolls_seen.size() >= 4 &&
+                                                        fakes::state().save_settings_calls > saves_before_loop,
+                L"all 8 apps x 4 options at varied scroll offsets open at layout coords, apply/persist, close");
+    flow_assert(f, L"dropdown.geometry_scroll_single_source", all_menu_geom,
+                L"painted menu rect, scrolled viewport hit-test and click precheck use one geometry");
+    flow_assert(f, L"dropdown.labels_effective_mode", all_labels && all_effective,
+                L"control label and effective start mode update immediately per app override");
+    // Global vs override distinction: Default follows the global Silent mode;
+    // Silent/Minimized/Off override it without touching the global setting.
+    {
+        for (int app = 0; app < MainWindow::kAppCount; ++app)
+            g_win->settings_.app_start_mode[static_cast<size_t>(app)] = -1;
+        g_win->rebuild_hot();
+        g_win->settings_.start_mode = core::StartMode::Silent;
+        g_win->set_settings_scroll(80);
+        auto open_app0_menu = [&](const std::wstring& id) {
+            MainWindow::SettingsLayout p = g_win->settings_layout();
+            g_win->ensure_settings_visible(p.app_row[0].top, p.app_row[0].bottom);
+            p = g_win->settings_layout();
+            const RECT c = g_win->settings_viewport_rect(p.app_ctl[0]);
+            click_logical_at((c.left + c.right) / 2, (c.top + c.bottom) / 2, f, id);
+        };
+        auto click_option = [&](int choice, const std::wstring& id) {
+            const MainWindow::SettingsLayout ml = g_win->settings_layout();
+            const int scroll = g_win->settings_scroll_;
+            const int cx = (ml.item[choice].left + ml.item[choice].right) / 2;
+            const int cy = (ml.item[choice].top + ml.item[choice].bottom) / 2 - scroll;
+            click_logical_at(cx, cy, f, id);
+        };
+        open_app0_menu(L"global_open");
+        click_option(0, L"global_default");
+        const bool d0 = g_win->settings_.app_start_mode[0] == -1 &&
+                        g_win->settings_.start_mode == core::StartMode::Silent &&
+                        app_mode_control_label(g_win->settings_, 0) == L"Default (Silent)";
+        // Reopen and override Off; global stays Silent.
+        open_app0_menu(L"override_open");
+        click_option(3, L"override_off");
+        const bool d1 = g_win->settings_.app_start_mode[0] == 2 &&
+                        g_win->settings_.start_mode == core::StartMode::Silent &&
+                        app_mode_control_label(g_win->settings_, 0) == L"Off" &&
+                        core::effective_start_mode(g_win->settings_, core::AppId::Apm) ==
+                            core::StartMode::Off &&
+                        app_mode_control_label(g_win->settings_, 1) == L"Default (Silent)";
+        flow_assert(f, L"dropdown.global_vs_override", d0 && d1,
+                    L"Default follows global Silent; per-app Off overrides only that app");
+    }
+    // Outside clicks: empty/header, other row, same control, client right-click,
+    // Esc, wheel, focus loss and page/tab change all close with no command fired.
+    {
+        for (int app = 0; app < MainWindow::kAppCount; ++app)
+            g_win->settings_.app_start_mode[static_cast<size_t>(app)] = -1;
+        g_win->rebuild_hot();
+        for (int app : { 2, 5 }) {
+            g_win->set_settings_scroll(app == 2 ? 0 : 180);
+            MainWindow::SettingsLayout pre = g_win->settings_layout();
+            g_win->ensure_settings_visible(pre.app_row[static_cast<size_t>(app)].top,
+                                          pre.app_row[static_cast<size_t>(app)].bottom);
+            pre = g_win->settings_layout();
+            (void)pre;
+            auto open_menu = [&]() {
+                MainWindow::SettingsLayout lc = g_win->settings_layout();
+                g_win->ensure_settings_visible(lc.app_row[static_cast<size_t>(app)].top,
+                                              lc.app_row[static_cast<size_t>(app)].bottom);
+                lc = g_win->settings_layout();
+                const RECT ctlv =
+                    g_win->settings_viewport_rect(lc.app_ctl[static_cast<size_t>(app)]);
+                click_logical_at((ctlv.left + ctlv.right) / 2, (ctlv.top + ctlv.bottom) / 2, f,
+                                 L"outside_open" + std::to_wstring(app));
+                return g_win->dropdown_open_app_ == app;
+            };
+                       // 1) Empty/header point outside menu.
+            const int saves0 = fakes::state().save_settings_calls;
+            const int mode0 = g_win->settings_.app_start_mode[static_cast<size_t>(app)];
+            bool ok_out = open_menu();
+            const int scroll0 = g_win->settings_scroll_;
+            MainWindow::SettingsLayout ml = g_win->settings_layout();
+            const int out_x = static_cast<int>(ml.menu.right) + 12;
+            const int out_y = 24;
+            const bool clicked_out = click_logical_at(out_x, out_y, f, L"outside_empty");
+            ok_out = ok_out && clicked_out && g_win->dropdown_open_app_ == -1 &&
+                     g_win->settings_.app_start_mode[static_cast<size_t>(app)] == mode0 &&
+                     fakes::state().save_settings_calls == saves0 &&
+                     g_win->settings_scroll_ == scroll0 &&
+                     g_win->page_ == MainWindow::Page::Settings &&
+                     !has_hot(MainWindow::Action::SetAppStartMode, app * 4);
+            // 2) Click another app row: closes and is consumed (does not open
+            // or apply anything); a second click opens that other dropdown.
+            const int other = app == 2 ? 5 : 2;
+            auto other_row_point = [&]() {
+                MainWindow::SettingsLayout p = g_win->settings_layout();
+                g_win->ensure_settings_visible(p.app_row[static_cast<size_t>(other)].top,
+                                               p.app_row[static_cast<size_t>(other)].bottom);
+                p = g_win->settings_layout();
+                const RECT r =
+                    g_win->settings_viewport_rect(p.app_row[static_cast<size_t>(other)]);
+                return POINT{ static_cast<int>(r.left) + 24, (r.top + r.bottom) / 2 };
+            };
+            const bool opened2 = open_menu();
+            ok_out = ok_out && opened2;
+            POINT other_pt = other_row_point();
+            click_logical_at(other_pt.x, other_pt.y, f, L"outside_other_row");
+            ok_out = ok_out && g_win->dropdown_open_app_ == -1 &&
+                     g_win->settings_.app_start_mode[static_cast<size_t>(other)] == -1 &&
+                     !has_hot(MainWindow::Action::SetAppStartMode, other * 4);
+            // Open the other dropdown with a fresh click, then same-button
+            // toggle closes it without saving.
+            other_pt = other_row_point();
+            click_logical_at(other_pt.x, other_pt.y, f, L"other_row_open");
+            ok_out = ok_out && g_win->dropdown_open_app_ == other;
+            const MainWindow::SettingsLayout cur_lay = g_win->settings_layout();
+            const RECT octl = g_win->settings_viewport_rect(
+                cur_lay.app_ctl[static_cast<size_t>(other)]);
+            click_logical_at((octl.left + octl.right) / 2, (octl.top + octl.bottom) / 2, f,
+                             L"same_button_toggle");
+            ok_out = ok_out && g_win->dropdown_open_app_ == -1 &&
+                     fakes::state().save_settings_calls == saves0;
+            // 3) Client right-click closes and is consumed.
+            const bool opened3 = open_menu();
+            ok_out = ok_out && opened3;
+            g_win->wnd_proc(WM_RBUTTONDOWN, 0, 0);
+            ok_out = ok_out && g_win->dropdown_open_app_ == -1 &&
+                     g_win->settings_.app_start_mode[static_cast<size_t>(app)] == mode0;
+            // 4) Esc closes.
+            const bool opened4 = open_menu();
+            ok_out = ok_out && opened4;
+            g_win->wnd_proc(WM_KEYDOWN, VK_ESCAPE, 0);
+            ok_out = ok_out && g_win->dropdown_open_app_ == -1 &&
+                     g_win->settings_.app_start_mode[static_cast<size_t>(app)] == mode0;
+            // 5) Wheel closes without scrolling.
+            const bool opened5 = open_menu();
+            ok_out = ok_out && opened5;
+            const int scroll_before_wheel = g_win->settings_scroll_;
+            g_win->wnd_proc(WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+            ok_out = ok_out && g_win->dropdown_open_app_ == -1 &&
+                     g_win->settings_scroll_ == scroll_before_wheel;
+            // 6) Focus loss / window switch closes.
+            const bool opened6 = open_menu();
+            ok_out = ok_out && opened6;
+            g_win->wnd_proc(WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
+            ok_out = ok_out && g_win->dropdown_open_app_ == -1 &&
+                     g_win->settings_.app_start_mode[static_cast<size_t>(app)] == mode0;
+            // 7) Tab/page change closes.
+            const bool opened7 = open_menu();
+            ok_out = ok_out && opened7;
+            click_hot(MainWindow::Action::NavHome, 0, f, L"tab_close");
+            ok_out = ok_out && g_win->dropdown_open_app_ == -1;
+            click_hot(MainWindow::Action::NavSettings, 0, f, L"tab_back");
+            // Re-open expander after tab return (state persists, but re-assert).
+            if (!g_win->settings_expander_open_)
+                click_hot(MainWindow::Action::ToggleCustomizeApps, 0, f, L"expander_reopen");
+            flow_assert(f, L"outside.close_variants_" + std::to_wstring(app), ok_out,
+                        L"empty/other-row/same-button/right-click/Esc/wheel/focus/tab close with no command");
+        }
+    }
+    // Reset all: visible after overrides, outside click while a menu is open
+    // does not trigger Reset (menu closes only), second click resets all once.
+    {
+        g_win->settings_.app_start_mode[3] = 2;
+        g_win->settings_.app_start_mode[5] = 0;
+        g_win->rebuild_hot();
+        MainWindow::SettingsLayout lay = g_win->settings_layout();
+        // Open a dropdown first (last installed row near Reset); click on
+        // Reset only dismisses the dropdown, no Reset command fires.
+        const int last_app = lay.installed_count > 0
+                                 ? lay.installed[static_cast<size_t>(lay.installed_count - 1)]
+                                 : 0;
+        g_win->ensure_settings_visible(lay.app_row[static_cast<size_t>(last_app)].top,
+                                       lay.reset_button.bottom);
+        lay = g_win->settings_layout();
+        const RECT ctl = g_win->settings_viewport_rect(
+            lay.app_ctl[static_cast<size_t>(last_app)]);
+        click_logical_at((ctl.left + ctl.right) / 2, (ctl.top + ctl.bottom) / 2, f,
+                         L"reset_open_menu");
+        const bool menu_was_open = g_win->dropdown_open_app_ == last_app;
+        const int saves_before_reset = fakes::state().save_settings_calls;
+        lay = g_win->settings_layout();
+        const RECT reset_now = g_win->settings_viewport_rect(lay.reset_button);
+        click_logical_at((reset_now.left + reset_now.right) / 2,
+                         (reset_now.top + reset_now.bottom) / 2, f, L"reset_while_menu");
+        const bool not_reset_yet =
+            g_win->dropdown_open_app_ == -1 && g_win->settings_.app_start_mode[3] == 2 &&
+            g_win->settings_.app_start_mode[5] == 0 &&
+            fakes::state().save_settings_calls == saves_before_reset;
+        // Now click Reset all with no menu open: clears all + persists once.
+        g_win->ensure_settings_visible(lay.reset_button.top, lay.reset_button.bottom);
+        lay = g_win->settings_layout();
+        const RECT reset2 = g_win->settings_viewport_rect(lay.reset_button);
+        click_logical_at((reset2.left + reset2.right) / 2, (reset2.top + reset2.bottom) / 2, f,
+                         L"reset_click");
+        bool all_default = true;
+        for (int app = 0; app < MainWindow::kAppCount; ++app)
+            all_default = all_default && g_win->settings_.app_start_mode[app] == -1 &&
+                           fakes::state().saved_settings.app_start_mode[app] == -1;
+        flow_assert(f, L"reset.all_via_layout",
+                    menu_was_open && not_reset_yet && all_default &&
+                        fakes::state().save_settings_calls == saves_before_reset + 1 &&
+                        !has_hot(MainWindow::Action::ResetAppStartModes, 0),
+                    L"Reset all requires a real click, clears every override, persists once, hides");
+    }
+    flow_png(f, L"01_after_dropdowns", L"main");
+}
+
+void flow_responsive_resize()
+{
+    const wchar_t* f = L"responsive_resize";
+    flow_begin();
+    for (int app = 0; app < MainWindow::kAppCount; ++app)
+        fake_install(app, L"1.0.0", false, false);
+    sync_state();
+    int dbg_reason = 0;
+    (void)dbg_reason;
+    auto bounds_ok = [&]() -> bool {
+        const int cx = g_win->content_x();
+        const int cw = g_win->content_w();
+        const int right = cx + cw;
+        bool ok = g_win->client_w_ >= 800 && g_win->client_h_ >= 620;
+        if (!ok) dbg_reason = 1;
+        bool sb = g_win->sidebar_settings_bottom() <= g_win->client_h_;
+        if (!sb && !dbg_reason) dbg_reason = 2;
+        ok = ok && sb;
+        for (int i = 0; i < MainWindow::kAppCount; ++i) {
+            const HotRect nav = find_hot_rect(MainWindow::Action::NavApp, i);
+            const bool nok = nav.found && nav.r.bottom <= g_win->client_h_;
+            if (!nok && !dbg_reason) dbg_reason = 3;
+            ok = ok && nok;
+        }
+        if (g_win->page_ == MainWindow::Page::Home) {
+            const int cols = g_win->home_columns();
+            const bool cok = cols >= 2 && g_win->home_card_w() >= 200;
+            if (!cok && !dbg_reason) dbg_reason = 4;
+            ok = ok && cok;
+            for (int i = 0; i < MainWindow::kAppCount; ++i) {
+                const HotRect r = find_hot_rect(MainWindow::Action::CardOpen, i);
+                const bool rok = r.found && r.r.left >= cx && r.r.right <= right &&
+                                 r.r.bottom <= g_win->strip_top();
+                if (!rok && !dbg_reason) dbg_reason = 5 + i;
+                ok = ok && rok;
+            }
+            const HotRect r0 = find_hot_rect(MainWindow::Action::CardOpen, 0);
+            const HotRect r1 = find_hot_rect(MainWindow::Action::CardOpen, 1);
+            const HotRect r2 = find_hot_rect(MainWindow::Action::CardOpen, 2);
+            const bool rowok = std::abs(r0.r.top - r1.r.top) <= 1 &&
+                (cols >= 3 ? std::abs(r0.r.top - r2.r.top) <= 1 : r2.r.top > r0.r.top);
+            if (!rowok && !dbg_reason) dbg_reason = 20;
+            ok = ok && rowok;
+            const int lx = (r0.r.left + r0.r.right) / 2;
+            const int ly = (r0.r.top + r0.r.bottom) / 2;
+            const MainWindow::Key k = g_win->find_hot(g_win->S(lx), g_win->S(ly));
+            const bool hitok = k.action == MainWindow::Action::CardOpen && k.arg == 0;
+            if (!hitok && !dbg_reason) dbg_reason = 21;
+            ok = ok && hitok;
+        } else if (g_win->page_ == MainWindow::Page::Settings) {
+            const MainWindow::SettingsLayout L = g_win->settings_layout();
+            bool sok = L.startup_card.left == cx && L.startup_card.right <= right;
+            sok = sok && L.appearance_card.right <= right && L.github_card.right <= right &&
+                  L.update_card.right <= right && L.ready_card.right <= right &&
+                  L.data_card.right <= right;
+            sok = sok && L.viewport_bottom == g_win->strip_top() - 8;
+            if (g_win->set_right_x() == cx)
+                sok = sok && L.update_card.top >= L.appearance_card.bottom;
+            else
+                sok = sok && L.update_card.left >= L.startup_card.right + 15;
+            if (L.scrollbar_visible)
+                sok = sok && L.scrollbar_x + 8 <= g_win->client_w_;
+            if (!sok && !dbg_reason) dbg_reason = 30;
+            ok = ok && sok;
+        } else if (g_win->page_ == MainWindow::Page::App) {
+            const MainWindow::CtrlLayout cl = g_win->compute_controls(0);
+            bool aok = !cl.visible || cl.top > 0;
+            for (const auto& b : cl.btns)
+                aok = aok && b.r.right <= cx + 324 && b.r.left >= cx;
+            const HotRect ask = find_hot_rect(MainWindow::Action::AskUninstall, 0);
+            aok = aok && ask.found && ask.r.left >= cx && ask.r.right <= right;
+            const HotRect open = find_hot_rect(MainWindow::Action::OpenApp, 0);
+            aok = aok && open.found && open.r.left >= cx && open.r.right <= right;
+            ok = ok && aok;
+        }
+        return ok;
+    };
+
+    g_win->set_client_layout_size(800, 640);
+    click_hot(MainWindow::Action::NavHome, 0, f, L"nav_home");
+    const bool home_small = bounds_ok() && g_win->home_columns() == 2;
+    g_win->set_client_layout_size(1366, 768);
+    const bool home_laptop = bounds_ok() && g_win->home_columns() == 3;
+    g_win->set_client_layout_size(1600, 900);
+    const bool home_fhd = bounds_ok() && g_win->home_columns() == 3;
+    g_win->set_client_layout_size(1920, 1080);
+    const bool home_large = bounds_ok() && g_win->home_columns() == 3;
+    flow_assert(f, L"resize.home_reflow",
+                home_small && home_laptop && home_fhd && home_large,
+                L"Home grid keeps 2/3 columns inside content above strip at 800x640, 1366x768, 1600x900, 1920x1080");
+
+    g_win->set_client_layout_size(800, 640);
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav_settings_small");
+    MainWindow::SettingsLayout Lsmall = g_win->settings_layout();
+    const bool stacked = g_win->set_right_x() == g_win->content_x();
+    const bool settings_small =
+        bounds_ok() && stacked && Lsmall.max_scroll > 0 &&
+        Lsmall.update_card.top >= Lsmall.appearance_card.bottom;
+    // Dropdown still opens to the right and stays inside the small client.
+    click_hot(MainWindow::Action::ToggleCustomizeApps, 0, f, L"expander_small");
+    g_win->ensure_settings_visible(Lsmall.expander_row.top, Lsmall.expander_row.bottom);
+    MainWindow::SettingsLayout pre = g_win->settings_layout();
+    g_win->ensure_settings_visible(pre.app_row[0].top, pre.app_row[0].bottom);
+    click_hot(MainWindow::Action::OpenAppStartMode, 0, f, L"open_menu_small");
+    const MainWindow::SettingsLayout ml = g_win->settings_layout();
+    const bool menu_small_ok =
+        ml.menu_open && ml.menu.right <= g_win->content_x() + g_win->content_w() - 8 &&
+        ml.menu.left >= g_win->content_x() + 8 &&
+        static_cast<int>(ml.menu.bottom) - g_win->settings_scroll_ <= g_win->set_view_bottom();
+    g_win->settings_menu_press(static_cast<int>(ml.menu.right) + 4, 70);
+    const bool menu_closed = g_win->dropdown_open_app_ == -1;
+    g_win->set_client_layout_size(1600, 900);
+    const MainWindow::SettingsLayout Llarge = g_win->settings_layout();
+    const bool stacked_large = g_win->set_right_x() == g_win->content_x();
+    const bool settings_large =
+        bounds_ok() && !stacked_large && Llarge.update_card.left >= Llarge.startup_card.right + 15 &&
+        Llarge.startup_card.right < Llarge.update_card.right;
+    flow_assert(f, L"resize.settings_adaptive",
+                settings_small && menu_small_ok && menu_closed && settings_large,
+                L"Settings stacks/scrolls at 800x640 and returns to two responsive columns at 1600x900");
+
+    g_win->set_client_layout_size(800, 640);
+    click_hot(MainWindow::Action::NavApp, 0, f, L"nav_app_small");
+    const bool app_small = bounds_ok();
+    g_win->set_client_layout_size(1600, 900);
+    const bool app_large = bounds_ok();
+    flow_assert(f, L"resize.app_adaptive", app_small && app_large,
+                L"App page controls/rows/hots stay inside content at small and large sizes");
+
+    g_win->set_client_layout_size(1920, 1080);
+    click_hot(MainWindow::Action::NavHome, 0, f, L"nav_home_max");
+    const bool max_ok = bounds_ok();
+    g_win->set_client_layout_size(960, 698);
+    const bool restore_ok = bounds_ok() && g_win->home_columns() == 2;
+    const int old_dpi = g_win->dpi_;
+    g_win->dpi_ = 144;
+    g_win->fonts_ = make_suite_fonts(144);
+    g_win->set_client_layout_size(800, 640);
+    const bool dpi_ok = bounds_ok();
+    g_win->dpi_ = old_dpi;
+    g_win->fonts_ = make_suite_fonts(old_dpi);
+    g_win->set_client_layout_size(960, 698);
+    flow_assert(f, L"resize.maximize_restore_dpi", max_ok && restore_ok && dpi_ok,
+                L"hit-test/layout stay valid after maximize, restore to 960x698 and DPI scale change");
+
+    // Status strip band is reserved only while a notice/job strip is shown;
+    // otherwise Settings/content uses the full height with no blank band.
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav_settings_strip");
+    g_win->clear_notice();
+    const MainWindow::SettingsLayout Ln = g_win->settings_layout();
+    const bool strip_hidden_ok =
+        g_win->strip_top() == g_win->client_h_ - 16 &&
+        Ln.viewport_bottom == g_win->client_h_ - 24 &&
+        (!Ln.scrollbar_visible ||
+         Ln.scrollbar_track_y + Ln.scrollbar_track_h == Ln.viewport_bottom);
+    g_win->set_notice(L"Test notice", false);
+    const MainWindow::SettingsLayout Ls = g_win->settings_layout();
+    const bool strip_shown_ok =
+        g_win->strip_top() == g_win->client_h_ - 66 &&
+        Ls.viewport_bottom == g_win->client_h_ - 74;
+    g_win->clear_notice();
+    const MainWindow::SettingsLayout Lr = g_win->settings_layout();
+    const bool strip_restored_ok =
+        g_win->strip_top() == g_win->client_h_ - 16 &&
+        Lr.viewport_bottom == g_win->client_h_ - 24;
+    flow_assert(f, L"resize.strip_reclaimed",
+                strip_hidden_ok && strip_shown_ok && strip_restored_ok,
+                L"no blank bottom strip band when idle; strip reserves space only while notice/job active");
 }
 
 void flow_settings_suite_update()
@@ -2677,6 +3543,508 @@ void flow_edges()
 
 // Failure / refusal edges: error notices are verbatim, state is not mutated,
 // controls come back, and quitting is refused while a job is active.
+void flow_suite_dock()
+{
+    const wchar_t* f = L"suite_dock";
+    flow_begin();
+    fake_install(0, L"1.4.2", true, true);   // APM installed + running
+    fake_install(1, L"2.0.1", false, false); // APO installed, stopped
+    sync_state();
+    set_release(0, L"1.4.2", L"1.4.2", 4200000);
+    g_win->recompute_update_flags();
+    click_hot(MainWindow::Action::NavSettings, 0, f, L"nav_settings");
+    const MainWindow::SettingsLayout sl0 = g_win->settings_layout();
+    const HotRect dock_row = find_hot_rect(MainWindow::Action::ToggleDock, 0);
+    flow_assert(f, L"toggle.hot_in_card",
+                dock_row.found && dock_row.r.top == sl0.dock_row.top - g_win->settings_scroll_ &&
+                    dock_row.r.bottom == sl0.dock_row.bottom - g_win->settings_scroll_ &&
+                    sl0.appearance_card.top > sl0.startup_card.bottom,
+                L"Show suite dock lives in the Appearance card below Startup");
+    flow_assert(f, L"default.off",
+                !g_win->settings_.show_dock && g_win->settings_.dock_mode == 0 &&
+                    g_win->settings_.dock_count == core::kDockDefaultDockCount &&
+                    !has_hot(MainWindow::Action::SetDockMode, 0) &&
+                    !has_hot(MainWindow::Action::SetDockMode, 1) &&
+                    !has_hot(MainWindow::Action::SetDockBackground, 0) &&
+                    !has_hot(MainWindow::Action::SetDockBackground, 1) &&
+                    !has_hot(MainWindow::Action::SetDockBackground, 2),
+                L"dock defaults off (Taskbar mode, 5 icons + folder); dock controls disabled when off");
+    const int saves0 = fakes::state().save_settings_calls;
+    const int runtime0 = fakes::state().runtime_calls;
+    const int launches_before_toggle = fakes::state().launch_calls;
+    const auto t_on0 = std::chrono::steady_clock::now();
+    click_hot(MainWindow::Action::ToggleDock, 0, f, L"toggle_dock_on");
+    const double toggle_on_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_on0).count();
+    flow_assert(f, L"toggle.on", g_win->settings_.show_dock && fakes::state().saved_settings.show_dock &&
+                                      fakes::state().save_settings_calls == saves0 + 1 &&
+                                      g_win->dock_enabled_,
+                L"Show suite dock on -> persisted show_dock=1 and dock host desired");
+    wchar_t timing_on[160];
+    std::swprintf(timing_on, 160,
+                  L"toggle on: no scans; save %.3fms sync %.3fms ui %.3fms total %.3fms "
+                  L"(headless < 50ms)",
+                  g_win->dock_last_toggle_save_ms_, g_win->dock_last_toggle_sync_ms_,
+                  g_win->dock_last_toggle_ui_ms_, g_win->dock_last_toggle_ms_);
+    flow_assert(f, L"toggle.on_fast_no_scans",
+                fakes::state().runtime_calls == runtime0 &&
+                    fakes::state().launch_calls == launches_before_toggle && toggle_on_ms < 50.0 &&
+                    g_win->dock_last_toggle_ms_ < 50.0 &&
+                    g_win->dock_last_toggle_save_ms_ < 10.0 &&
+                    g_win->dock_last_toggle_ui_ms_ < 25.0 &&
+                    g_win->dock_last_toggle_sync_ms_ < 25.0,
+                timing_on);
+    {
+        const MainWindow::SettingsLayout sl = g_win->settings_layout();
+        g_win->ensure_settings_visible(sl.dock_mode_row.top, sl.dock_bg_row.bottom);
+    }
+    flow_png(f, L"01_settings_dock_on", L"main");
+    // Dock background selector (Clear default, Subtle/Solid persisted live).
+    flow_assert(f, L"background.enabled_hots",
+                has_hot(MainWindow::Action::SetDockMode, 0) &&
+                    has_hot(MainWindow::Action::SetDockMode, 1) &&
+                    has_hot(MainWindow::Action::SetDockBackground, 0) &&
+                    has_hot(MainWindow::Action::SetDockBackground, 1) &&
+                    has_hot(MainWindow::Action::SetDockBackground, 2),
+                L"dock position and background segment hots appear once the dock is enabled");
+    click_hot(MainWindow::Action::SetDockMode, 1, f, L"dock_mode_floating");
+    flow_assert(f, L"mode.floating_persisted",
+                g_win->settings_.dock_mode == 1 &&
+                    fakes::state().saved_settings.dock_mode == 1,
+                L"Dock position Floating persists dock_mode=floating");
+    click_hot(MainWindow::Action::SetDockMode, 0, f, L"dock_mode_taskbar");
+    flow_assert(f, L"mode.taskbar_persisted",
+                g_win->settings_.dock_mode == 0 &&
+                    fakes::state().saved_settings.dock_mode == 0,
+                L"Dock position Taskbar persists default dock_mode");
+    click_hot(MainWindow::Action::SetDockBackground, 1, f, L"dock_bg_subtle");
+    flow_assert(f, L"background.subtle",
+                g_win->settings_.dock_background == 1 &&
+                    fakes::state().saved_settings.dock_background == 1,
+                L"Subtle dock background persists dock_background=subtle");
+    click_hot(MainWindow::Action::SetDockBackground, 2, f, L"dock_bg_solid");
+    flow_assert(f, L"background.solid",
+                g_win->settings_.dock_background == 2 &&
+                    fakes::state().saved_settings.dock_background == 2,
+                L"Solid dock background persists dock_background=solid");
+    flow_png(f, L"01b_settings_dock_solid", L"main");
+    click_hot(MainWindow::Action::SetDockBackground, 0, f, L"dock_bg_clear");
+    flow_assert(f, L"background.clear",
+                g_win->settings_.dock_background == 0 &&
+                    fakes::state().saved_settings.dock_background == 0,
+                L"Clear dock background persists dock_background=none");
+    const auto t_off0 = std::chrono::steady_clock::now();
+    click_hot(MainWindow::Action::ToggleDock, 0, f, L"toggle_dock_off");
+    const double toggle_off_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_off0).count();
+    flow_assert(f, L"toggle.off", !g_win->settings_.show_dock && !fakes::state().saved_settings.show_dock &&
+                                       !g_win->dock_enabled_,
+                L"Show suite dock off -> persisted show_dock=0, host stop desired");
+    wchar_t timing_off[160];
+    std::swprintf(timing_off, 160,
+                  L"toggle off: no scans; save %.3fms sync %.3fms ui %.3fms total %.3fms "
+                  L"(headless < 50ms)",
+                  g_win->dock_last_toggle_save_ms_, g_win->dock_last_toggle_sync_ms_,
+                  g_win->dock_last_toggle_ui_ms_, g_win->dock_last_toggle_ms_);
+    flow_assert(f, L"toggle.off_fast_no_scans",
+                fakes::state().runtime_calls == runtime0 && toggle_off_ms < 50.0 &&
+                    g_win->dock_last_toggle_ms_ < 50.0 &&
+                    g_win->dock_last_toggle_save_ms_ < 10.0,
+                timing_off);
+    // Windowless harness: dock_sync must never create a window/helper.
+    g_win->dock_sync();
+    flow_assert(f, L"no_real_window", fakes::state().launch_calls == launches_before_toggle,
+                L"windowless harness never spawns a real dock host process");
+
+    // Pure layout + visibility decisions. The dock host runs independently;
+    // its UI reuse of core layout/state is verified here without creating real
+    // windows in the windowless harness.
+    const core::DockEnv env = dock_render_env(L"1080", 96);
+    const core::DockLayout lay = core::compute_dock_layout(env);
+    const core::DockArrangement all = core::dock_default_arrangement();
+    const core::DockArrangement base = core::dock_arrange_validate(all.order, 4);
+    flow_assert(f, L"layout.default_split",
+                all.dock_count == 5 && lay.placement == core::DockPlacement::Docked &&
+                    lay.visible_count == 5 && lay.folder_slot == 5 &&
+                    lay.sizes.icon == 24 && lay.sizes.gap == 16 &&
+                    lay.sizes.pill_h == 40 && lay.width == 244 &&
+                    lay.window.right == 752 && lay.window.left == 508 &&
+                    core::kDockItemCount - lay.visible_count == 4,
+                L"1080p@96: default 5 icons + folder right-aligned to the centered taskbar group");
+    {
+        const core::DockLayout notebook = core::compute_dock_layout(dock_render_env(L"notebook", 96));
+        const core::DockLayout fhd = core::compute_dock_layout(dock_render_env(L"1080", 96));
+        const core::DockLayout qhd = core::compute_dock_layout(dock_render_env(L"2k", 96));
+        const core::DockLayout uhd = core::compute_dock_layout(dock_render_env(L"4k", 96));
+        const bool margins_ok =
+            notebook.window.right == 521 && notebook.window.left >= 267 &&
+            fhd.window.right == 752 && fhd.window.left >= 228 &&
+            qhd.window.right == 1072 && qhd.window.left >= 228 &&
+            uhd.window.right == 1504 && uhd.window.left >= 456;
+        bool selector_ok = true;
+        for (int c = 1; c <= core::kDockMaxVisible; ++c) {
+            core::DockEnv e = env;
+            e.dock_count = c;
+            const core::DockLayout lc = core::compute_dock_layout(e);
+            selector_ok = selector_ok && lc.visible_count == c &&
+                          lc.width == (c + 1) * 24 + c * 16 + 20 &&
+                          lc.window.right == 752 && lc.window.left == 752 - lc.width;
+        }
+        core::DockEnv many = env;
+        many.center_left = 430;
+        const core::DockLayout many_lay = core::compute_dock_layout(many);
+        core::DockEnv tiny = env;
+        tiny.center_left = 300;
+        const core::DockLayout float_lay = core::compute_dock_layout(tiny);
+        const bool many_float_ok =
+            many_lay.placement == core::DockPlacement::Docked && many_lay.visible_count == 3 &&
+            many_lay.window.right == 422 && many_lay.window.left == 258 &&
+            float_lay.placement == core::DockPlacement::Floating && float_lay.visible_count == 5 &&
+            float_lay.window.right == 1912 && float_lay.window.left == 1668 &&
+            float_lay.window.bottom == 1024 &&
+            !core::dock_uses_topmost_layer(float_lay.placement) &&
+            core::dock_uses_topmost_layer(many_lay.placement);
+        core::DockEnv fmode = env;
+        fmode.dock_mode = static_cast<int>(core::DockMode::Floating);
+        const core::DockLayout fmode_lay = core::compute_dock_layout(fmode);
+        const bool explicit_float_ok =
+            fmode_lay.placement == core::DockPlacement::Floating &&
+            fmode_lay.window.right == 1912 && fmode_lay.visible_count == 5 &&
+            !core::dock_uses_topmost_layer(fmode_lay.placement);
+        // Fullscreen/borderless monitor cover and hidden taskbar still hide
+        // floating; a normal window elsewhere/covering is natural z-order
+        // occlusion (no layout hide/foreground gating).
+        core::DockEnv fl_fs = fmode;
+        fl_fs.fullscreen = true;
+        core::DockEnv fl_tb = fmode;
+        fl_tb.taskbar_visible = false;
+        const bool floating_rules_ok =
+            core::compute_dock_layout(fl_fs).hide_reason == core::DockHideReason::Fullscreen &&
+            core::compute_dock_layout(fl_tb).hide_reason == core::DockHideReason::TaskbarNotVisible &&
+            core::compute_dock_layout(fmode).placement == core::DockPlacement::Floating;
+        flow_assert(f, L"layout.adaptive_capacity",
+                    notebook.visible_count == 3 && core::kDockItemCount - notebook.visible_count == 6 &&
+                        fhd.visible_count == 5 && qhd.visible_count == 5 && uhd.visible_count == 5 &&
+                        margins_ok && selector_ok && many_float_ok && explicit_float_ok &&
+                        floating_rules_ok,
+                    L"docked right-aligned topmost; tiny gap floats bottom-right non-topmost desktop layer; fullscreen/taskbar hide floating");
+    }
+
+    // Visibility rule: taskbar clicks/shell overlays never hide; only a
+    // taskbar that is hidden/auto-hidden off-monitor or a genuine full-monitor
+    // non-shell foreground app hides the dock.
+    {
+        const core::DockRect monitor{ 0, 0, 1920, 1080 };
+        const core::DockRect taskbar{ 0, 1032, 1920, 1080 };
+        const core::DockRect borderless{ 0, 0, 1920, 1080 };
+        const core::DockRect work_max{ 0, 0, 1920, 1032 };
+        const bool game_hides =
+            core::dock_window_hides_dock(true, false, false, false, false, borderless, monitor);
+        const bool taskbar_strip_shows =
+            !core::dock_window_hides_dock(true, false, false, false, false,
+                                          core::DockRect{ 0, 1032, 1920, 1080 }, monitor);
+        const bool own_shows =
+            !core::dock_window_hides_dock(true, false, false, true, false, borderless, monitor);
+        const bool shell_shows =
+            !core::dock_window_hides_dock(true, false, false, false, true, borderless, monitor);
+        const bool cloaked_shows =
+            !core::dock_window_hides_dock(true, false, true, false, false, borderless, monitor);
+        const bool normal_max_shows =
+            !core::dock_window_hides_dock(true, false, false, false, false, work_max, monitor);
+        const bool shell_classes =
+            core::dock_class_is_shell_overlay(L"Shell_TrayWnd") &&
+            core::dock_class_is_shell_overlay(L"#32768") &&
+            core::dock_class_is_shell_overlay(L"Windows.UI.Core.CoreWindow") &&
+            core::dock_class_is_shell_overlay(L"XamlExplorerHostIslandWindow") &&
+            core::dock_class_is_shell_overlay(L"StartMenuExperienceHost") &&
+            core::dock_class_is_shell_overlay(L"NotifyIconOverflowWindow") &&
+            !core::dock_class_is_shell_overlay(L"UnityWndClass");
+        flow_assert(f, L"visibility.fullscreen_decision",
+                    game_hides && taskbar_strip_shows && own_shows && shell_shows &&
+                        cloaked_shows && normal_max_shows && shell_classes,
+                    L"full-monitor non-shell foreground app hides; taskbar-only/own/shell/normal max keep dock");
+        // Shell overlay / desk peek (Start, Search, taskbar menus, Win+D /
+        // Show desktop): QUNS_APP + shell classes never hide; taskbar stays
+        // considered visible during shell overlays; fullscreen still hides.
+        const bool overlay_visible =
+            core::dock_quns_is_shell_overlay_state(core::kDockQunsApp) &&
+            core::dock_taskbar_is_visible(true, false, false, taskbar, monitor, true) &&
+            !core::dock_fullscreen_should_hide(true, false, core::kDockQunsApp) &&
+            !core::dock_fullscreen_should_hide(true, true, core::kDockQunsBusy) &&
+            core::dock_fullscreen_should_hide(true, false, core::kDockQunsBusy) &&
+            core::dock_fullscreen_should_hide(false, false, core::kDockQunsRunningD3dFullScreen);
+        core::DockEnv peek_env = env;
+        peek_env.shell_overlay = true;
+        peek_env.desktop_active = true;
+        core::DockEnv peek_float = peek_env;
+        peek_float.dock_mode = static_cast<int>(core::DockMode::Floating);
+        core::DockEnv peek_fs = peek_env;
+        peek_fs.shell_overlay = false;
+        peek_fs.desktop_active = false;
+        peek_fs.fullscreen = true;
+        flow_assert(f, L"visibility.shell_and_desk_peek",
+                    overlay_visible &&
+                        core::compute_dock_layout(peek_env).placement == core::DockPlacement::Docked &&
+                        core::compute_dock_layout(peek_float).placement ==
+                            core::DockPlacement::Floating &&
+                        core::compute_dock_layout(peek_fs).hide_reason ==
+                            core::DockHideReason::Fullscreen,
+                    L"Start/Search shell overlays and Show desktop keep docked/floating dock visible; fullscreen still hides");
+        core::DockEnv fl = env;
+        fl.dock_mode = static_cast<int>(core::DockMode::Floating);
+        core::DockEnv fl_fs = fl;
+        fl_fs.fullscreen = true;
+        core::DockEnv fl_tb = fl;
+        fl_tb.taskbar_visible = false;
+        flow_assert(f, L"visibility.floating_desktop_layer",
+                    !core::dock_uses_topmost_layer(core::DockPlacement::Floating) &&
+                        core::dock_uses_topmost_layer(core::DockPlacement::Docked) &&
+                        core::compute_dock_layout(fl).placement == core::DockPlacement::Floating &&
+                        core::compute_dock_layout(fl_fs).hide_reason == core::DockHideReason::Fullscreen &&
+                        core::compute_dock_layout(fl_tb).hide_reason == core::DockHideReason::TaskbarNotVisible,
+                    L"floating is non-topmost desktop layer (normal windows occlude naturally, no foreground hide); fullscreen/taskbar rules still apply");
+        const bool tb_visible = core::dock_taskbar_is_visible(true, true, false, taskbar, monitor);
+        const bool tb_hidden = !core::dock_taskbar_is_visible(true, false, false, taskbar, monitor);
+        const bool tb_missing = !core::dock_taskbar_is_visible(false, true, false, taskbar, monitor);
+        const bool tb_autohide_off =
+            !core::dock_taskbar_is_visible(true, true, true, core::DockRect{ 0, 1080, 1920, 1120 },
+                                           monitor);
+        const bool tb_autohide_sliver =
+            !core::dock_taskbar_is_visible(true, true, true, core::DockRect{ 0, 1074, 1920, 1122 },
+                                           monitor);
+        const bool tb_autohide_hover =
+            core::dock_taskbar_is_visible(true, true, true, taskbar, monitor);
+        flow_assert(f, L"visibility.taskbar_states",
+                    tb_visible && tb_hidden && tb_missing && tb_autohide_off && tb_autohide_sliver &&
+                        tb_autohide_hover,
+                    L"taskbar visible/hidden/missing/auto-hide off+sliver+hover state transitions");
+        core::DockEnv auto_hide = env;
+        auto_hide.taskbar_auto_hide = true;
+        auto_hide.taskbar_visible = false;
+        const core::DockLayout ah_hidden = core::compute_dock_layout(auto_hide);
+        auto_hide.taskbar_visible = true;
+        const core::DockLayout ah_hover = core::compute_dock_layout(auto_hide);
+        flow_assert(f, L"visibility.auto_hide_restore",
+                    ah_hidden.placement == core::DockPlacement::Hidden &&
+                        ah_hidden.hide_reason == core::DockHideReason::AutoHideTaskbar &&
+                        ah_hover.placement == core::DockPlacement::Docked,
+                    L"auto-hide taskbar hides dock while slid away and shows it when hovered");
+        core::DockEnv hidden_tb = env;
+        hidden_tb.taskbar_visible = false;
+        const core::DockLayout tb_gone = core::compute_dock_layout(hidden_tb);
+        hidden_tb.taskbar_visible = true;
+        const core::DockLayout tb_back = core::compute_dock_layout(hidden_tb);
+        flow_assert(f, L"visibility.taskbar_hidden_restore",
+                    tb_gone.placement == core::DockPlacement::Hidden &&
+                        tb_gone.hide_reason == core::DockHideReason::TaskbarNotVisible &&
+                        tb_back.placement == core::DockPlacement::Docked,
+                    L"taskbar hidden hides dock and returning to desktop restores it");
+        core::DockEnv good = env;
+        core::DockLayout shown = core::compute_dock_layout(good);
+        core::DockEnv bad = good;
+        bad.taskbar_valid = false;
+        bad.taskbar = core::DockRect{};
+        bad.work = core::DockRect{};
+        const core::DockEnv stable = core::stabilize_dock_env(bad, &good);
+        const core::DockLayout held = core::compute_dock_layout(stable);
+        flow_assert(f, L"visibility.transient_taskbar_retained",
+                    shown.placement == core::DockPlacement::Docked &&
+                        held.placement == core::DockPlacement::Docked &&
+                        held.window.left == shown.window.left &&
+                        held.window.top == shown.window.top,
+                    L"transient invalid taskbar query keeps last good docked rect");
+        core::DockEnv fs = good;
+        fs.fullscreen = true;
+        const core::DockLayout hidden_fs = core::compute_dock_layout(fs);
+        core::DockEnv back = good;
+        back.fullscreen = false;
+        const core::DockLayout restored = core::compute_dock_layout(core::stabilize_dock_env(back, &fs));
+        flow_assert(f, L"visibility.fullscreen_reshow",
+                    hidden_fs.placement == core::DockPlacement::Hidden &&
+                        hidden_fs.hide_reason == core::DockHideReason::Fullscreen &&
+                        restored.placement == core::DockPlacement::Docked,
+                    L"hides for fullscreen and restores the docked slot afterwards");
+        flow_assert(f, L"visibility.settings_untouched",
+                    g_win->settings_.show_dock == fakes::state().saved_settings.show_dock,
+                    L"visibility decisions never auto-flip persisted show_dock");
+        // Helper lifecycle: hub starts/stops the independent dock host only
+        // from the setting; DEV never spawns; disabled/running stops.
+        const bool lifecycle =
+            core::dock_host_action(true, false, false) == core::DockHostAction::Start &&
+            core::dock_host_action(true, false, true) == core::DockHostAction::None &&
+            core::dock_host_action(false, false, true) == core::DockHostAction::Stop &&
+            core::dock_host_action(false, false, false) == core::DockHostAction::None &&
+            core::dock_host_action(true, true, false) == core::DockHostAction::None &&
+            core::dock_host_command_line(L"C:\\Apps\\LightSuite.exe", false) ==
+                std::wstring(L"\"C:\\Apps\\LightSuite.exe\" --dock-host");
+        flow_assert(f, L"host.lifecycle", lifecycle,
+                    L"dock host starts when enabled, stays single-instance, stops when disabled, never in DEV");
+    }
+    // Background rendering: None leaves the pill area fully transparent so the
+    // real taskbar shows through; Solid paints it opaque; Subtle in between.
+    {
+        DockPaintState ps = dock_render_state(L"1080", 96);
+        ps.hover_slot = -1;
+        ps.hover_t = 0.0;
+        const int w = core::dock_rect_w(ps.paint_rect);
+        const int h = core::dock_rect_h(ps.paint_rect);
+        const int px = 2;
+        const int py = h / 2;
+        ps.background = 0;
+        std::vector<uint32_t> argb0;
+        const bool ok0 = dock_compose(ps, g_win->theme_, g_win->icons_, argb0);
+        const uint32_t a0 = ok0 ? (argb0[static_cast<size_t>(py) * w + px] >> 24) : 255u;
+        ps.background = 1;
+        std::vector<uint32_t> argb1;
+        const bool ok1 = dock_compose(ps, g_win->theme_, g_win->icons_, argb1);
+        const uint32_t a1 = ok1 ? (argb1[static_cast<size_t>(py) * w + px] >> 24) : 0u;
+        ps.background = 2;
+        std::vector<uint32_t> argb2;
+        const bool ok2 = dock_compose(ps, g_win->theme_, g_win->icons_, argb2);
+        const uint32_t a2 = ok2 ? (argb2[static_cast<size_t>(py) * w + px] >> 24) : 0u;
+        flow_assert(f, L"background.render_transparent_default",
+                    ok0 && a0 == 0 && a1 > 0 && a1 < 200 && a2 > 200,
+                    L"None = transparent pill area, Subtle = translucent, Solid = opaque");
+        // Hover tile is visible in None mode (taskbar-style highlight).
+        ps.background = 0;
+        ps.hover_slot = 3;
+        ps.hover_t = 1.0;
+        std::vector<uint32_t> argbh;
+        const bool okh = dock_compose(ps, g_win->theme_, g_win->icons_, argbh);
+        const uint32_t ah =
+            okh ? (argbh[static_cast<size_t>(py) * w + (lay.slot_x[3] - lay.sizes.gap / 2 + 2)] >> 24) : 0u;
+        flow_assert(f, L"background.hover_highlight", okh && ah > 0 && ah < 80,
+                    L"None mode still shows a subtle native-style hover tile");
+    }
+
+    // Pure drag/drop arrangement operations and settings round-trip.
+    const core::DockArrangement reordered = core::dock_drop_in_dock(base, lay, 2, 0);
+    flow_assert(f, L"drag.reorder", reordered.order[0] == 2 && reordered.order[2] == 1 &&
+                                          reordered.dock_count == 4,
+                L"dock drag reorder keeps 4 visible icons");
+    const core::DockArrangement to_folder = core::dock_drop_to_folder(reordered, lay, 2);
+    flow_assert(f, L"drag.to_folder_persisted", to_folder.order[8] == 1 && to_folder.dock_count == 3,
+                L"drag into folder shrinks dock prefix");
+    const core::DockLayout lay3 = core::compute_dock_layout(
+        [&] { core::DockEnv e = env; e.dock_count = 3; return e; }());
+    const core::DockArrangement from_folder = core::dock_drop_to_dock(to_folder, lay3, 0, 2);
+    flow_assert(f, L"drag.from_folder_persisted",
+                from_folder.dock_count == 4 && from_folder.order[2] == 4,
+                L"drag from folder into dock grows dock prefix within adaptive capacity");
+    // Use a 4-visible layout to exercise overflow reorder with several folder items.
+    const core::DockLayout lay4 = core::compute_dock_layout(
+        [&] { core::DockEnv e = env; e.dock_count = 4; return e; }());
+    const core::DockArrangement in_folder = core::dock_drop_in_overflow(base, lay4, 0, 1);
+    flow_assert(f, L"drag.overflow_reorder_persisted",
+                in_folder.order[4] == 5 && in_folder.order[5] == 4,
+                L"overflow folder drag reorder keeps dock prefix");
+    core::Settings persisted{};
+    persisted.show_dock = true;
+    persisted.dock_background = 2;
+    persisted.dock_count = to_folder.dock_count;
+    for (int i = 0; i < core::kDockItemCount; ++i)
+        persisted.dock_order[i] = to_folder.order[static_cast<size_t>(i)];
+    const core::Settings parsed = core::parse_settings(core::serialize_settings(persisted));
+    flow_assert(f, L"arrangement.round_trip",
+                parsed.show_dock && parsed.dock_background == 2 && parsed.dock_count == 3 &&
+                    parsed.dock_order[8] == 1,
+                L"dock arrangement/background persist through settings.ini");
+    const core::DockLayout lay_c4 = core::compute_dock_layout(
+        [&] { core::DockEnv e = env; e.widgets_right = 300; e.center_left = 536; return e; }());
+    const core::DockArrangement menu_to_dock = core::dock_toggle_folder(base, lay_c4, true, 0);
+    flow_assert(f, L"menu.move_to_dock",
+                lay_c4.fit_capacity == 4 && menu_to_dock.dock_count == 4 &&
+                    menu_to_dock.order[3] == 4 && menu_to_dock.order[4] == 3,
+                L"context-menu move to dock replaces last visible icon when capacity is full");
+    const core::DockArrangement menu_to_folder = core::dock_toggle_folder(base, lay_c4, false, 0);
+    flow_assert(f, L"menu.move_to_folder", menu_to_folder.dock_count == 3 && menu_to_folder.order[8] == 0,
+                L"context-menu move to folder persists");
+    const core::DockArrangement reset = core::dock_default_arrangement();
+    flow_assert(f, L"order.reset",
+                reset.dock_count == core::kDockDefaultDockCount && reset.order[0] == 0 &&
+                    reset.order[8] == 8,
+                L"reset order restores the adaptive default arrangement");
+    // Pure drag preview target for overflow -> dock insertion + folder hover.
+    const core::DockArrangement drop_preview =
+        core::dock_drop_to_dock(base, lay4, 0, 2);
+    const core::DockArrangement folder_preview =
+        core::dock_drop_to_folder(all, lay, 3);
+    flow_assert(f, L"drag.preview_targets",
+                core::dock_drag_target(lay4, lay4.slot_x[2] + 12) == 2 &&
+                    drop_preview.dock_count == 5 && drop_preview.order[2] == 4 &&
+                    folder_preview.dock_count == 4 && folder_preview.order[8] == 3,
+                L"overflow drag preview targets exact insertion slot; dock drag over folder highlights folder drop");
+
+    // Overflow popup animation frames stay above the dock and on-screen.
+    const core::DockOverflowLayout mid = core::compute_dock_overflow(lay, 5, 0.5);
+    const core::DockOverflowLayout done = core::compute_dock_overflow(lay, 5, 1.0);
+    flow_assert(f, L"overflow.upward_animation",
+                mid.valid && mid.slide_offset > 0 && mid.fade == 0.5 && done.slide_offset == 0 &&
+                    done.fade == 1.0 && done.panel.bottom <= lay.window.top &&
+                    done.panel.top >= env.work.top + 8,
+                L"folder stack slides/fades upward from the dock and stays on-screen");
+    flow_assert(f, L"overflow.hit_frames",
+                core::dock_overflow_hit_test(done, done.item[1].left + 4, done.item[1].top + 4) == 1 &&
+                    core::dock_overflow_hit_test(mid, mid.item[1].left + 4,
+                                                 mid.item[1].top + mid.slide_offset + 4) == 1,
+                L"popup hit-test follows the slide offset");
+
+    // Hub close-to-tray vs exit never stops an enabled independent dock host;
+    // only disabling the setting (or the dock's own Exit dock) does.
+    {
+        g_win->settings_.show_dock = true;
+        g_win->dock_sync();
+        g_win->settings_.close_to_tray = true;
+        g_win->close_requested();
+        const bool tray_kept = !g_win->shutting_down_ && g_win->dock_enabled_ &&
+                               g_win->settings_.show_dock;
+        g_win->settings_.close_to_tray = false;
+        g_win->close_requested();
+        const bool exit_keeps_dock = g_win->shutting_down_ && g_win->dock_enabled_ &&
+                                     g_win->settings_.show_dock;
+        g_win->shutting_down_ = false;
+        flow_assert(f, L"close.tray_vs_exit", tray_kept && exit_keeps_dock,
+                    L"Close to tray and hub exit both keep the enabled dock host running");
+        g_win->settings_.show_dock = false;
+        g_win->dock_sync();
+    }
+
+    // Bounded hover/overflow icon cache (deprecated in-process dock removed;
+    // dock_art still used by the dock host so keep the cache bounded).
+    {
+        DockPaintState ps = dock_render_state(L"1080", 96);
+        const size_t cache0 = g_win->icons_.cache_size();
+        size_t cache_pass0 = 0;
+        size_t cache_pass1 = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int slot = 0; slot < ps.layout.visible_count; ++slot) {
+                ps.hover_slot = slot;
+                for (int step = 0; step <= 20; ++step) {
+                    ps.hover_t = step / 20.0;
+                    std::vector<uint32_t> argb;
+                    dock_compose(ps, g_win->theme_, g_win->icons_, argb);
+                }
+            }
+            ps.hover_slot = -1;
+            ps.folder_open = true;
+            for (int step = 0; step <= 20; ++step) {
+                ps.overflow_t = step / 20.0;
+                ps.hover_overflow = step % 2;
+                ps.paint_rect = core::dock_paint_rect(ps.layout, ps.overflow_count, ps.overflow_t);
+                std::vector<uint32_t> argb;
+                dock_compose(ps, g_win->theme_, g_win->icons_, argb);
+            }
+            if (pass == 0)
+                cache_pass0 = g_win->icons_.cache_size();
+            else
+                cache_pass1 = g_win->icons_.cache_size();
+        }
+        flow_assert(f, L"cache.bounded_animation",
+                    cache_pass1 == cache_pass0 && cache_pass1 <= cache0 + 90,
+                    L"hover/overflow animation cache is bounded and stops growing on repeat");
+    }
+}
+
 void flow_failure_edges()
 {
     const wchar_t* f = L"failure_edges";
@@ -2784,6 +4152,8 @@ void run_flow_suite()
     flow_app_compressor_lifecycle();
     flow_settings_toggles_modes();
     flow_settings_overrides();
+    flow_settings_dropdowns();
+    flow_responsive_resize();
     flow_settings_suite_update();
     flow_quick_rows();
     flow_quick_actions();
@@ -2791,6 +4161,7 @@ void run_flow_suite()
     flow_tray_hits();
     flow_strip_states();
     flow_edges();
+    flow_suite_dock();
     flow_failure_edges();
 }
 

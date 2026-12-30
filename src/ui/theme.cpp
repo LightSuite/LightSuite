@@ -57,6 +57,17 @@ double color_luminance(COLORREF c)
     return (0.299 * GetRValue(c) + 0.587 * GetGValue(c) + 0.114 * GetBValue(c)) / 255.0;
 }
 
+bool taskbar_accent_enabled()
+{
+    DWORD value = 0;
+    DWORD bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"ColorPrevalence", RRF_RT_REG_DWORD, nullptr, &value, &bytes) != ERROR_SUCCESS)
+        return false;
+    return value != 0;
+}
+
 } // namespace
 
 Theme load_theme(int theme_mode)
@@ -122,6 +133,18 @@ Theme load_theme(int theme_mode)
     // Text/icon color on top of the accent follows its luminance (white on
     // dark accents, near-black on light accents).
     theme.on_accent = color_luminance(theme.accent) > 0.55 ? RGB(16, 16, 16) : RGB(255, 255, 255);
+
+    // Taskbar material: Windows 11 uses a translucent taskbar tinted by the
+    // system accent when "Show accent color on Start and taskbar" is on.
+    const bool accent_taskbar = taskbar_accent_enabled();
+    if (accent_taskbar) {
+        const COLORREF base = theme.dark ? RGB(28, 28, 28) : RGB(243, 243, 243);
+        theme.taskbar = blend_color(theme.icon_accent, base, 0.58);
+    } else {
+        theme.taskbar = theme.dark ? RGB(32, 32, 32) : RGB(243, 243, 243);
+    }
+    theme.taskbar_edge = blend_color(theme.taskbar, theme.text, theme.dark ? 0.14 : 0.12);
+    theme.popup_alpha = 242;
     return theme;
 }
 

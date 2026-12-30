@@ -2,6 +2,7 @@
 
 #include "json.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstddef>
 #include <cstring>
@@ -455,6 +456,64 @@ Settings parse_settings(const std::string& text) {
             // Legacy boolean written by earlier builds: 0 = launcher only.
             if (parse_bool_text(value, parsed))
                 settings.start_mode = parsed ? StartMode::Silent : StartMode::Off;
+        } else if (key == "close_to_tray" || key == "minimize_to_tray") {
+            // Legacy alias preserved for stored settings files.
+            if (parse_bool_text(value, parsed))
+                settings.close_to_tray = parsed;
+        } else if (key == "show_dock") {
+            if (parse_bool_text(value, parsed))
+                settings.show_dock = parsed;
+        } else if (key == "dock_order") {
+            int parsed_order[9] = {};
+            bool seen[9] = {};
+            int n = 0;
+            size_t start = 0;
+            bool ok = true;
+            while (start <= value.size() && ok) {
+                size_t comma = value.find(',', start);
+                const std::string part =
+                    trim_a(value.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+                if (part.empty() || part.size() > 1 || part[0] < '0' || part[0] > '8') {
+                    ok = false;
+                    break;
+                }
+                const int id = part[0] - '0';
+                if (n >= 9 || seen[id]) {
+                    ok = false;
+                    break;
+                }
+                parsed_order[n++] = id;
+                seen[id] = true;
+                if (comma == std::string::npos)
+                    break;
+                start = comma + 1;
+            }
+            if (ok && n == 9) {
+                for (int i = 0; i < 9; ++i)
+                    settings.dock_order[i] = parsed_order[i];
+            }
+        } else if (key == "dock_count") {
+            if (value.size() == 1 && value[0] >= '0' && value[0] <= '9') {
+                int count = value[0] - '0';
+                // v0.3.13's default 8 was indistinguishable from an explicit
+                // 8; migrate that old default to the new default 5. Explicit
+                // other old values clamp to the new maximum 6.
+                if (count == 8)
+                    count = kDockDefaultDockCount;
+                settings.dock_count = std::clamp(count, 0, kDockMaxVisible);
+            }
+        } else if (key == "dock_mode") {
+            if (value == "floating" || value == "1")
+                settings.dock_mode = 1;
+            else if (value == "taskbar" || value == "0")
+                settings.dock_mode = 0;
+        } else if (key == "dock_background") {
+            if (value == "subtle" || value == "1")
+                settings.dock_background = 1;
+            else if (value == "solid" || value == "2")
+                settings.dock_background = 2;
+            else if (value == "none" || value == "0")
+                settings.dock_background = 0;
         }
         if (end == text.size()) break;
     }
@@ -488,6 +547,39 @@ std::string serialize_settings(const Settings& settings) {
         out += kModeWords[override];
         out += "\n";
     }
+    if (settings.close_to_tray) {
+        out += "close_to_tray=1\n";
+    }
+    if (settings.show_dock) {
+        out += "show_dock=1\n";
+    }
+    bool custom_order = false;
+    for (int i = 0; i < 9; ++i) {
+        if (settings.dock_order[i] != i) {
+            custom_order = true;
+            break;
+        }
+    }
+    if (custom_order) {
+        out += "dock_order=";
+        for (int i = 0; i < 9; ++i) {
+            if (i > 0)
+                out += ",";
+            out += static_cast<char>('0' + settings.dock_order[i]);
+        }
+        out += "\n";
+    }
+    if (settings.dock_count != kDockDefaultDockCount) {
+        out += "dock_count=";
+        out += static_cast<char>('0' + std::max(0, std::min(kDockMaxVisible, settings.dock_count)));
+        out += "\n";
+    }
+    if (settings.dock_mode == 1)
+        out += "dock_mode=floating\n";
+    if (settings.dock_background == 1)
+        out += "dock_background=subtle\n";
+    else if (settings.dock_background == 2)
+        out += "dock_background=solid\n";
     return out;
 }
 

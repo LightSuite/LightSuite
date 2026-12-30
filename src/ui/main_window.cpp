@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -10,12 +11,14 @@
 #include <string>
 #include <vector>
 
+#include <commctrl.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
 #include "ui_style.h"
 #include "widgets.h"
+#include "core/dock.h"
 #include "core/identity.h"
 #include "core/ui_scale.h"
 #include "platform/platform.h"
@@ -36,6 +39,7 @@ constexpr wchar_t kGlyphLink[] = L"\uE71B";
 constexpr wchar_t kGlyphInfo[] = L"\uE946";
 constexpr wchar_t kGlyphChevronLeft[] = L"\uE76B";
 constexpr wchar_t kGlyphChevronRight[] = L"\uE76C";
+constexpr wchar_t kGlyphChevronDown[] = L"\uE70D";
 constexpr wchar_t kGlyphPrev[] = L"\uE892";
 constexpr wchar_t kGlyphNext[] = L"\uE893";
 constexpr wchar_t kGlyphPlay[] = L"\uE768";
@@ -58,39 +62,52 @@ constexpr int kSidebarSettingsBottom = kSidebarSettingsTop + kSidebarItemH;
 constexpr int kClientH = 698; // fits every sidebar app plus Settings
 constexpr int kStripTop = kClientH - 66;
 constexpr int kStripH = 44;
-constexpr int kContentX = 108; // sidebar + 24 padding
+constexpr int kContentX = 108; // sidebar + 24 padding (default 960 width)
 constexpr int kContentW = 828;
-
-// Home app-card grid shared by paint_home and rebuild_hot (8 apps = 4 rows,
-// bottom stays above the status strip at y=kStripTop).
+constexpr int kMinClientW = 800;
+constexpr int kMinClientH = 620;
 constexpr int kHomeGridTop = 200;
-constexpr int kHomeCardW = (kContentW - 12) / 2;
-constexpr int kHomeCardH = 84;
-constexpr int kHomeCardStep = 92;
+constexpr int kHomeCardGap = 8;
+constexpr int kHomeCardHMax = 84;
 
-// Settings page geometry shared by paint_settings and rebuild_hot.
+// Settings page geometry shared by paint_settings, rebuild_hot and scroll.
+// All content rects are in content-local logical px; painting applies
+// -settings_scroll_ and hots subtract it, fixed viewport chrome does neither.
 constexpr int kSetLeftW = 456;
 constexpr int kSetColGap = 16;
 constexpr int kSetRightX = kContentX + kSetLeftW + kSetColGap; // 580
 constexpr int kSetRightW = kContentW - kSetLeftW - kSetColGap; // 356
 constexpr int kSetCardY = 100;
-constexpr int kSetPrefPad = 14;
-constexpr int kSetPrefRowH = 64;
-constexpr int kSetPrefsH = kSetPrefPad * 2 + 3 * kSetPrefRowH; // 220
-constexpr int kSetAppsY = kSetCardY + kSetPrefsH + 16;        // 336
-constexpr int kSetAppsPad = 12;
-constexpr int kSetAppRowH = 28;
-constexpr int kSetAppsH = kSetAppsPad * 2 + static_cast<int>(core::AppId::Count) * kSetAppRowH; // 248
-constexpr int kSetUpdateY = kSetCardY;                        // 100
+constexpr int kSetCardPadY = 8;
+constexpr int kSetCardPadX = 16;
+constexpr int kSetRowH = 56;
+constexpr int kSetCardHeaderH = 50;
+constexpr int kSetExpanderH = 44;
+constexpr int kSetAppRowH = 36;
+constexpr int kSetResetH = 40;
+constexpr int kSetCardGap = 12;
 constexpr int kSetUpdateH = 164;
-constexpr int kSetReadyY = kSetUpdateY + kSetUpdateH + 16;    // 280
-constexpr int kSetReadyH = 136;
-constexpr int kSetLinkY = kSetReadyY + kSetReadyH + 16;       // 432
-constexpr int kSetLinkH = 56;
-constexpr int kSetLinkGap = 12;
-constexpr int kSetAppSegW = 64;
-constexpr int kSetAppSegGap = 5;
-constexpr int kSetAppSegH = 24;
+constexpr int kSetReadyH = 156;
+constexpr int kSetLinkH = 60;
+constexpr int kSetSegH = 32;
+constexpr int kSetSegGap = 6;
+constexpr int kSetSegRadius = 4;
+constexpr int kSetSegMinW = 64;
+constexpr int kSetDropW = 156;
+constexpr int kSetDropH = 32;
+constexpr int kSetContentViewTop = 68;
+constexpr int kSetContentViewBottom = kStripTop - 8; // 624
+constexpr int kSetScrollStep = 48;
+constexpr int kSetScrollbarX = kContentX + kContentW + 8; // 944
+constexpr int kSetScrollbarW = 8;
+constexpr int kSetScrollbarTop = 76;
+constexpr int kSetScrollbarBottom = kStripTop - 8; // 624
+// App start-mode dropdown popup (single line items, opens to the RIGHT of
+// the control, Windows 11 ComboBox style accent bar on the selected item).
+constexpr int kModeMenuMinW = 236;
+constexpr int kModeMenuItemH = 32;
+constexpr int kModeMenuPad = 4;
+constexpr int kModeMenuGap = 6;
 
 // Quick panel geometry shared by paint_quick, show_quick_panel and
 // quick_rebuild_hot: one row per catalog app, footer (+ job line) below.
@@ -112,6 +129,11 @@ constexpr int quick_footer_top(int count, bool has_job) {
 }
 constexpr int quick_height(int count, bool has_job) {
     return quick_footer_top(count, has_job) + kQuickFooterH + kQuickBottomPad;
+}
+
+DWORD main_window_style()
+{
+    return WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
 }
 
 COLORREF on_color(COLORREF c)
@@ -368,6 +390,9 @@ MainWindow::MainWindow(HINSTANCE instance, const std::wstring& initial_page) : i
 
 MainWindow::~MainWindow()
 {
+    if (settings_tip_hwnd_ && IsWindow(settings_tip_hwnd_))
+        DestroyWindow(settings_tip_hwnd_);
+    settings_tip_hwnd_ = nullptr;
     if (job_thread_.joinable())
         job_thread_.detach();
     if (icon_small_ && icon_small_ != icon_big_)
@@ -436,18 +461,154 @@ void MainWindow::reload_theme_fonts()
 
 int MainWindow::outer_window_width() const
 {
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(kClientW), S(kClientH) };
-    AdjustWindowRectExForDpi(&rc, style, FALSE, WS_EX_APPWINDOW, static_cast<UINT>(monitor_dpi_));
+    RECT rc{ 0, 0, S(client_w_), S(client_h_) };
+    AdjustWindowRectExForDpi(&rc, main_window_style(), FALSE, WS_EX_APPWINDOW,
+                             static_cast<UINT>(std::max(96, monitor_dpi_)));
     return rc.right - rc.left;
 }
 
 int MainWindow::outer_window_height() const
 {
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(kClientW), S(kClientH) };
-    AdjustWindowRectExForDpi(&rc, style, FALSE, WS_EX_APPWINDOW, static_cast<UINT>(monitor_dpi_));
+    RECT rc{ 0, 0, S(client_w_), S(client_h_) };
+    AdjustWindowRectExForDpi(&rc, main_window_style(), FALSE, WS_EX_APPWINDOW,
+                             static_cast<UINT>(std::max(96, monitor_dpi_)));
     return rc.bottom - rc.top;
+}
+
+int MainWindow::content_x() const
+{
+    return kSidebarW + 24;
+}
+
+int MainWindow::content_w() const
+{
+    return std::max(320, client_w_ - content_x() - 24);
+}
+
+bool MainWindow::status_strip_visible() const
+{
+    return job_active_ || batch_active_ || notice_visible_;
+}
+
+int MainWindow::strip_top() const
+{
+    // Reserve the 66px status strip band only while a notice/job strip is
+    // actually shown; otherwise the content viewport uses the full height.
+    return client_h_ - (status_strip_visible() ? 66 : 16);
+}
+
+int MainWindow::strip_h() const
+{
+    return kStripH;
+}
+
+int MainWindow::set_view_bottom() const
+{
+    return strip_top() - 8;
+}
+
+int MainWindow::set_left_w() const
+{
+    const int cw = content_w();
+    if (cw < 700)
+        return cw; // stacked single-column layout
+    if (cw >= kContentW)
+        return kSetLeftW + (cw - kContentW) / 2;
+    return std::max(356, cw - kSetColGap - kSetRightW);
+}
+
+int MainWindow::set_right_x() const
+{
+    if (content_w() < 700)
+        return content_x();
+    return content_x() + set_left_w() + kSetColGap;
+}
+
+int MainWindow::set_right_w() const
+{
+    if (content_w() < 700)
+        return content_w();
+    return content_x() + content_w() - set_right_x();
+}
+
+int MainWindow::home_columns() const
+{
+    const int cw = content_w();
+    if (cw >= 1080)
+        return 3;
+    if (cw >= 620)
+        return 2;
+    return 1;
+}
+
+int MainWindow::home_card_w() const
+{
+    const int cols = home_columns();
+    return std::max(200, (content_w() - (cols - 1) * 12) / cols);
+}
+
+int MainWindow::home_card_h() const
+{
+    const int cols = home_columns();
+    const int rows = (kAppCount + cols - 1) / cols;
+    const int avail = strip_top() - kHomeGridTop - 8 - (rows - 1) * kHomeCardGap;
+    return std::clamp(rows > 0 ? avail / rows : kHomeCardHMax, 64, kHomeCardHMax);
+}
+
+int MainWindow::home_card_step() const
+{
+    return home_card_h() + kHomeCardGap;
+}
+
+int MainWindow::sidebar_step() const
+{
+    // 8 app rows + Settings row (item height = step - 4), gap 30, margins.
+    const int step = (client_h_ - 168) / (kAppCount + 1);
+    return std::clamp(step, 46, kSidebarItemStep);
+}
+
+int MainWindow::sidebar_item_h() const
+{
+    return sidebar_step() - 4;
+}
+
+int MainWindow::sidebar_settings_top() const
+{
+    return kSidebarAppTop + kAppCount * sidebar_step() + kSidebarSettingsGap;
+}
+
+int MainWindow::sidebar_settings_bottom() const
+{
+    return sidebar_settings_top() + sidebar_item_h();
+}
+
+void MainWindow::set_client_layout_size(int logical_w, int logical_h)
+{
+    logical_w = std::max(kMinClientW, logical_w);
+    logical_h = std::max(kMinClientH, logical_h);
+    if (logical_w == client_w_ && logical_h == client_h_)
+        return;
+    client_w_ = logical_w;
+    client_h_ = logical_h;
+    const SettingsLayout lay = settings_layout();
+    if (settings_scroll_ > lay.max_scroll)
+        settings_scroll_ = lay.max_scroll;
+    if (settings_scroll_ < 0)
+        settings_scroll_ = 0;
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::update_layout_size_from_hwnd()
+{
+    if (!hwnd_)
+        return;
+    RECT rc{};
+    if (!GetClientRect(hwnd_, &rc) || rc.right <= 0 || rc.bottom <= 0)
+        return;
+    const int dpi = dpi_ > 0 ? dpi_ : 96;
+    set_client_layout_size(MulDiv(rc.right, 96, dpi), MulDiv(rc.bottom, 96, dpi));
 }
 
 void MainWindow::apply_initial_layout()
@@ -568,7 +729,7 @@ bool MainWindow::create(bool start_minimized)
     fonts_ = make_suite_fonts(dpi_);
     theme_ = load_theme(0);
 
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    const DWORD style = main_window_style();
     const DWORD ex = WS_EX_APPWINDOW;
     const int win_w = outer_window_width();
     const int win_h = outer_window_height();
@@ -584,6 +745,7 @@ bool MainWindow::create(bool start_minimized)
         SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_small_));
     apply_initial_layout();
     apply_window_theme(hwnd_, theme_);
+    create_settings_tooltip();
 
     quick_hwnd_ = create_quick_window();
 
@@ -614,6 +776,7 @@ bool MainWindow::create(bool start_minimized)
     poll_links(); // launches the pending silent apps and reads existing state
     rebuild_hot();
     update_tray_tip();
+    dock_sync();
 
     if (!start_minimized_) {
         if (wait_for_apps)
@@ -641,6 +804,7 @@ void MainWindow::start_initial_checks()
 
 void MainWindow::show_main(int page_code)
 {
+    close_mode_menu(false);
     if (page_code == kShowHome) {
         page_ = Page::Home;
     } else if (page_code == kShowSettings) {
@@ -677,6 +841,22 @@ void MainWindow::show_main(int page_code)
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void MainWindow::close_requested()
+{
+    if (shutting_down_)
+        return;
+    if (settings_.close_to_tray) {
+        // Explicit opt-in: keep running in the tray with the dock following the
+        // usual taskbar/foreground visibility rules; tray clicks reopen.
+        hide_quick_panel();
+        close_mode_menu(false);
+        if (hwnd_)
+            ShowWindow(hwnd_, SW_HIDE);
+        return;
+    }
+    quit_app();
+}
+
 void MainWindow::quit_app()
 {
     // During a hub self-update the elevated setup asks the running hub to
@@ -688,6 +868,8 @@ void MainWindow::quit_app()
         return;
     }
     shutting_down_ = true;
+    // The dock runs in its own host process: closing/exiting the hub must
+    // leave an enabled dock running (only Settings off / Exit dock stops it).
     DestroyWindow(hwnd_);
 }
 
@@ -819,9 +1001,16 @@ bool MainWindow::catalog_all_ok() const
 
 void MainWindow::set_notice(const std::wstring& text, bool error)
 {
+    const bool strip_was = status_strip_visible();
     notice_ = text;
     notice_error_ = error;
     notice_visible_ = true;
+    if (!strip_was) {
+        const SettingsLayout lay = settings_layout();
+        if (settings_scroll_ > lay.max_scroll)
+            settings_scroll_ = lay.max_scroll;
+        rebuild_hot();
+    }
     if (hwnd_)
         SetTimer(hwnd_, 1, 8000, nullptr);
     if (hwnd_)
@@ -832,10 +1021,19 @@ void MainWindow::set_notice(const std::wstring& text, bool error)
 
 void MainWindow::clear_notice()
 {
+    const bool strip_was = status_strip_visible();
     notice_visible_ = false;
     notice_.clear();
     if (hwnd_)
         KillTimer(hwnd_, 1);
+    if (strip_was && !status_strip_visible()) {
+        const SettingsLayout lay = settings_layout();
+        if (settings_scroll_ > lay.max_scroll)
+            settings_scroll_ = lay.max_scroll;
+        rebuild_hot();
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 // ------------------------------------------------------------- LightLink ----
@@ -1121,7 +1319,7 @@ MainWindow::CtrlLayout MainWindow::compute_controls(int app) const
     // in a left column; the suite info rows move to the right column (see
     // paint_app_page). Geometry below mirrors each panel's row order and
     // proportions, with suite chrome kept outside the panel card.
-    const int cx = kContentX;
+    const int cx = content_x();
     const int cw = 324;
     const int x0 = cx + 12;
     const int right = cx + cw - 12;
@@ -2009,11 +2207,19 @@ void MainWindow::toggle_setting(bool startup)
             return;
         }
         settings_.start_with_windows = want;
-        platform::save_settings(settings_);
+        platform::save_settings_async(settings_);
     } else {
         settings_.check_updates_on_start = !settings_.check_updates_on_start;
-        platform::save_settings(settings_);
+        platform::save_settings_async(settings_);
     }
+    rebuild_hot();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::toggle_close_to_tray()
+{
+    settings_.close_to_tray = !settings_.close_to_tray;
+    platform::save_settings_async(settings_);
     rebuild_hot();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -2023,7 +2229,7 @@ void MainWindow::set_start_mode(core::StartMode mode)
     if (settings_.start_mode == mode)
         return;
     settings_.start_mode = mode;
-    platform::save_settings(settings_);
+    platform::save_settings_async(settings_);
     // Re-arm the auto-start and convert apps already running from a previous
     // mode, with the same loading splash as a startup sweep. Apps with a
     // per-app override convert to their override, not to this global mode.
@@ -2035,14 +2241,520 @@ void MainWindow::set_start_mode(core::StartMode mode)
     finish_mode_change();
 }
 
-void MainWindow::set_app_start_mode(int app, int override_mode)
+void MainWindow::close_mode_menu(bool keep_focus)
+{
+    dropdown_open_app_ = -1;
+    dropdown_active_ = 0;
+    if (!keep_focus)
+        settings_focus_app_ = -1;
+}
+
+RECT MainWindow::settings_viewport_rect(const RECT& local) const
+{
+    return RECT{ local.left, local.top - settings_scroll_, local.right,
+                 local.bottom - settings_scroll_ };
+}
+
+bool MainWindow::settings_menu_contains_logical(int lx, int ly) const
+{
+    const SettingsLayout lay = settings_layout();
+    if (!lay.menu_open || lay.menu_app < 0)
+        return false;
+    const RECT m = settings_viewport_rect(lay.menu);
+    return lx >= m.left && lx < m.right && ly >= m.top && ly < m.bottom;
+}
+
+bool MainWindow::settings_menu_press(int lx, int ly)
+{
+    if (dropdown_open_app_ < 0)
+        return false;
+    if (settings_menu_contains_logical(lx, ly))
+        return false; // menu item: let the normal hot hit-test run
+    // Any click outside an item (empty area, other row/control/dropdown,
+    // menu's own button, title bar/NC handled separately) closes the popup
+    // and is consumed so no underlying command fires from the dismiss click.
+    settings_dismiss_popup();
+    return true;
+}
+
+void MainWindow::settings_dismiss_popup()
+{
+    if (dropdown_open_app_ < 0)
+        return;
+    close_mode_menu(false);
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+namespace {
+const wchar_t* start_mode_name(core::StartMode m)
+{
+    return m == core::StartMode::Silent ? L"Silent"
+                                        : (m == core::StartMode::Minimized ? L"Minimized" : L"Off");
+}
+
+std::wstring app_mode_default_label(core::StartMode global)
+{
+    return std::wstring(L"Default (") + start_mode_name(global) + L")";
+}
+
+std::wstring app_mode_control_label(const core::Settings& settings, int app)
+{
+    if (app < 0 || app >= static_cast<int>(core::AppId::Count))
+        return std::wstring();
+    const int override = settings.app_start_mode[static_cast<size_t>(app)];
+    if (override < 0 || override > 2)
+        return app_mode_default_label(settings.start_mode);
+    return start_mode_name(static_cast<core::StartMode>(override));
+}
+
+const wchar_t* app_mode_menu_label(int choice)
+{
+    static const wchar_t* const kSilent = L"Silent \u00B7 Tray only";
+    static const wchar_t* const kMinimized = L"Minimized \u00B7 Tray + taskbar";
+    static const wchar_t* const kOff = L"Off \u00B7 Don't start";
+    if (choice == 1) return kSilent;
+    if (choice == 2) return kMinimized;
+    return kOff;
+}
+} // namespace
+
+MainWindow::SettingsLayout MainWindow::settings_layout() const
+{
+    SettingsLayout L;
+    L.expander_open = settings_expander_open_;
+    const int left_x = content_x();
+    const int left_w = set_left_w();
+    const int card_r = left_x + left_w;
+    const int right_x = set_right_x();
+    const int right_w = set_right_w();
+    const int right_r = right_x + right_w;
+    const bool stacked = content_w() < 700;
+    const int inner_r = card_r - kSetCardPadX;
+
+    for (int i = 0; i < kAppCount; ++i) {
+        if (!apps_[static_cast<size_t>(i)].installed.installed)
+            continue;
+        L.installed[static_cast<size_t>(L.installed_count++)] = i;
+        const int ov = settings_.app_start_mode[static_cast<size_t>(i)];
+        if (ov >= 0 && ov <= 2)
+            ++L.customized_count;
+    }
+
+    auto layout_seg = [&](const wchar_t* const labels[3], const RECT& row, RECT out[3]) -> int {
+        int w = kSetSegMinW;
+        for (int i = 0; i < 3; ++i)
+            w = std::max(w, text_w(fonts_.small_strong, labels[i]) + 12);
+        const int total = 3 * w + 2 * kSetSegGap;
+        const int right = row.right - kSetCardPadX;
+        const int l = right - total;
+        const int top = row.top + (static_cast<int>(row.bottom - row.top) - kSetSegH) / 2;
+        for (int i = 0; i < 3; ++i) {
+            const int x = l + i * (w + kSetSegGap);
+            out[i] = RECT{ x, top, x + w, top + kSetSegH };
+        }
+        return l;
+    };
+    auto layout_seg2 = [&](const wchar_t* const labels[2], const RECT& row, RECT out[2]) -> int {
+        int w = kSetSegMinW;
+        for (int i = 0; i < 2; ++i)
+            w = std::max(w, text_w(fonts_.small_strong, labels[i]) + 12);
+        w = std::max(w, 84);
+        const int total = 2 * w + kSetSegGap;
+        const int right = row.right - kSetCardPadX;
+        const int l = right - total;
+        const int top = row.top + (static_cast<int>(row.bottom - row.top) - kSetSegH) / 2;
+        for (int i = 0; i < 2; ++i) {
+            const int x = l + i * (w + kSetSegGap);
+            out[i] = RECT{ x, top, x + w, top + kSetSegH };
+        }
+        return l;
+    };
+
+    // ---- Left column: Startup card ----------------------------------------
+    int y = kSetCardY;
+    const int startup_top = y;
+    y += kSetCardHeaderH;
+    int row_y = startup_top + kSetCardHeaderH + kSetCardPadY;
+    L.startup_win_row = RECT{ left_x, row_y, card_r, row_y + kSetRowH };
+    row_y += kSetRowH;
+    L.checks_row = RECT{ left_x, row_y, card_r, row_y + kSetRowH };
+    row_y += kSetRowH;
+    L.close_tray_row = RECT{ left_x, row_y, card_r, row_y + kSetRowH };
+    row_y += kSetRowH;
+    L.startapps_row = RECT{ left_x, row_y, card_r, row_y + kSetRowH };
+    static const wchar_t* const kStartLabels[3] = { L"Silent", L"Minimized", L"Off" };
+    layout_seg(kStartLabels, L.startapps_row, L.start_mode_seg);
+    row_y += kSetRowH;
+    L.expander_row = RECT{ left_x, row_y, card_r, row_y + kSetExpanderH };
+    row_y += kSetExpanderH;
+    if (L.expander_open) {
+        if (L.installed_count == 0) {
+            L.empty_row = RECT{ left_x + 8, row_y, card_r - 8, row_y + kSetAppRowH };
+            row_y += kSetAppRowH;
+        }
+        for (int k = 0; k < L.installed_count; ++k) {
+            const int app = L.installed[static_cast<size_t>(k)];
+            const RECT row{ left_x + 8, row_y, card_r - 8, row_y + kSetAppRowH };
+            L.app_row[static_cast<size_t>(app)] = row;
+            const int ctl_r = card_r - kSetCardPadX;
+            L.app_ctl[static_cast<size_t>(app)] =
+                RECT{ ctl_r - kSetDropW, row_y + (kSetAppRowH - kSetDropH) / 2, ctl_r,
+                      row_y + (kSetAppRowH - kSetDropH) / 2 + kSetDropH };
+            row_y += kSetAppRowH;
+        }
+        if (L.customized_count > 0) {
+            L.reset_row = RECT{ left_x, row_y, card_r, row_y + kSetResetH };
+            const int bw = std::max(96, text_w(fonts_.button, L"Reset all") + 24);
+            L.reset_button = RECT{ inner_r - bw, row_y + 4, inner_r, row_y + 4 + 32 };
+            row_y += kSetResetH;
+        }
+    }
+    const int startup_bottom = row_y + kSetCardPadY;
+    L.startup_card = RECT{ left_x, startup_top, card_r, startup_bottom };
+
+    // ---- Left column: Appearance card -------------------------------------
+    const int app_top = startup_bottom + kSetCardGap;
+    row_y = app_top + kSetCardHeaderH + kSetCardPadY;
+    L.dock_row = RECT{ left_x, row_y, card_r, row_y + kSetRowH };
+    row_y += kSetRowH;
+    L.dock_mode_row = RECT{ left_x, row_y, card_r, row_y + kSetRowH };
+    static const wchar_t* const kDockModeLabels[2] = { L"Taskbar", L"Floating" };
+    layout_seg2(kDockModeLabels, L.dock_mode_row, L.dock_mode_seg);
+    row_y += kSetRowH;
+    L.dock_bg_row = RECT{ left_x, row_y, card_r, row_y + kSetRowH };
+    static const wchar_t* const kBgLabels[3] = { L"Clear", L"Subtle", L"Solid" };
+    layout_seg(kBgLabels, L.dock_bg_row, L.dock_bg_seg);
+    row_y += kSetRowH;
+    L.appearance_card = RECT{ left_x, app_top, card_r, row_y + kSetCardPadY };
+
+    // ---- Right column: unified cards (icon/title, status, action) ---------
+    const int up_y = stacked ? L.appearance_card.bottom + kSetCardGap : kSetCardY;
+    L.update_card = RECT{ right_x, up_y, right_r, up_y + kSetUpdateH };
+    {
+        const std::wstring label = suite_update_label();
+        const int bw = std::max(120, text_w(fonts_.button, label) + 34);
+        L.update_action = RECT{ right_r - 16 - bw, up_y + 118, right_r - 16, up_y + 150 };
+    }
+    const int rd_y = up_y + kSetUpdateH + 12;
+    L.ready_card = RECT{ right_x, rd_y, right_r, rd_y + kSetReadyH };
+    L.ready_install_path = RECT{ right_x + 16, rd_y + 104, right_r - 16, rd_y + 120 };
+    L.ready_data_path = RECT{ right_x + 16, rd_y + 124, right_r - 16, rd_y + 140 };
+    const int data_y = rd_y + kSetReadyH + 12;
+    L.data_card = RECT{ right_x, data_y, right_r, data_y + kSetLinkH };
+    {
+        const int bw = std::max(76, text_w(fonts_.button, L"Open folder") + 34);
+        L.data_action = RECT{ right_r - 16 - bw, data_y + 14, right_r - 16, data_y + 46 };
+        L.data_path = RECT{ right_x + 64, data_y + 29, L.data_action.left - 10, data_y + 47 };
+    }
+    const int gh_y = data_y + kSetLinkH + 12;
+    L.github_card = RECT{ right_x, gh_y, right_r, gh_y + kSetLinkH };
+    {
+        const int bw = std::max(72, text_w(fonts_.button, L"Open") + 34);
+        L.github_action = RECT{ right_r - 16 - bw, gh_y + 14, right_r - 16, gh_y + 46 };
+    }
+
+    // ---- Dropdown popup (right side of the control, clamp on-screen) ------
+    L.menu_app = -1;
+    if (dropdown_open_app_ >= 0 && dropdown_open_app_ < kAppCount) {
+        for (int k = 0; k < L.installed_count; ++k) {
+            if (L.installed[static_cast<size_t>(k)] == dropdown_open_app_) {
+                L.menu_app = dropdown_open_app_;
+                break;
+            }
+        }
+        if (L.menu_app >= 0) {
+            L.menu_open = true;
+            const std::wstring dflt = app_mode_default_label(settings_.start_mode);
+            int menu_w = kModeMenuMinW;
+            menu_w = std::max(menu_w, text_w(fonts_.body, dflt) + 34);
+            for (int i = 1; i < 4; ++i)
+                menu_w = std::max(menu_w, text_w(fonts_.body, app_mode_menu_label(i)) + 34);
+            const int menu_h = kModeMenuPad * 2 + 4 * kModeMenuItemH;
+            const RECT& ctl = L.app_ctl[static_cast<size_t>(L.menu_app)];
+            int left = ctl.right + kModeMenuGap;
+            const int max_left = content_x() + content_w() - 8 - menu_w;
+            if (left > max_left)
+                left = max_left;
+            if (left < content_x() + 8)
+                left = content_x() + 8;
+            const int top = std::max(8, static_cast<int>(ctl.top));
+            L.menu = RECT{ left, top, left + menu_w, top + menu_h };
+            for (int i = 0; i < 4; ++i) {
+                const int iy = top + kModeMenuPad + i * kModeMenuItemH;
+                L.item[i] = RECT{ left + 4, iy, left + menu_w - 4, iy + kModeMenuItemH };
+            }
+        }
+    }
+
+    // ---- Scroll extent (left startup/appearance + right cards + menu) -----
+    int content_bottom = std::max(L.appearance_card.bottom, L.github_card.bottom);
+    if (L.menu_open)
+        content_bottom = std::max(content_bottom, static_cast<int>(L.menu.bottom));
+    L.viewport_top = kSetContentViewTop;
+    L.viewport_bottom = set_view_bottom();
+    L.content_h = content_bottom + 12 - kSetContentViewTop;
+    const int view_h = std::max(1, L.viewport_bottom - L.viewport_top);
+    L.max_scroll = std::max(0, L.content_h - view_h);
+    const int scroll = std::clamp(settings_scroll_, 0, L.max_scroll);
+    if (L.max_scroll > 0) {
+        L.scrollbar_visible = true;
+        L.scrollbar_x = content_x() + content_w() + 8;
+        L.scrollbar_track_y = kSetScrollbarTop;
+        L.scrollbar_track_h = L.viewport_bottom - kSetScrollbarTop;
+        L.scrollbar_thumb_h = std::max(40, L.scrollbar_track_h * view_h / std::max(view_h, L.content_h));
+        const int travel = L.scrollbar_track_h - L.scrollbar_thumb_h;
+        L.scrollbar_thumb_y = L.scrollbar_track_y + (L.max_scroll > 0 ? travel * scroll / L.max_scroll : 0);
+    }
+    return L;
+}
+
+std::wstring MainWindow::middle_truncate(const UiFont& font, const std::wstring& value,
+                                         int max_logical_w) const
+{
+    if (max_logical_w <= 0)
+        return std::wstring();
+    if (text_w(font, value) <= max_logical_w)
+        return value;
+    const std::wstring ell(1, static_cast<wchar_t>(0x2026));
+    if (text_w(font, ell) > max_logical_w)
+        return ell;
+    int lo = 1;
+    int hi = std::max(1, static_cast<int>(value.size()) - 1);
+    std::wstring best = ell;
+    while (lo <= hi) {
+        const int keep = (lo + hi) / 2;
+        const int pre = (keep + 1) / 2;
+        const int suf = keep - pre;
+        const std::wstring cand = value.substr(0, static_cast<size_t>(pre)) + ell +
+                                  value.substr(value.size() - static_cast<size_t>(suf));
+        if (text_w(font, cand) <= max_logical_w) {
+            best = cand;
+            lo = keep + 1;
+        } else {
+            hi = keep - 1;
+        }
+    }
+    return best;
+}
+
+void MainWindow::draw_segmented(Canvas& c, const RECT seg[3], const wchar_t* const labels[3],
+                                int selected, Action action, bool enabled) const
+{
+    for (int i = 0; i < 3; ++i) {
+        const bool active = i == selected;
+        const bool hover = enabled && !active && hover_ == Key{ action, i };
+        const bool press = enabled && !active && pressed_ == Key{ action, i };
+        COLORREF fill = theme_.control;
+        COLORREF edge = theme_.border;
+        COLORREF fg = theme_.text2;
+        if (!enabled) {
+            if (active) {
+                fill = blend_color(theme_.accent, theme_.card, 0.55);
+                edge = kNoEdge;
+                fg = blend_color(theme_.on_accent, fill, 0.35);
+            } else {
+                fill = blend_color(theme_.control, theme_.card, 0.45);
+                edge = blend_color(theme_.border, theme_.card, 0.5);
+                fg = blend_color(theme_.text2, theme_.card, 0.45);
+            }
+        } else if (active) {
+            fill = theme_.accent;
+            edge = kNoEdge;
+            fg = theme_.on_accent;
+        } else if (press) {
+            fill = style_press_fill(theme_);
+            fg = theme_.text;
+        } else if (hover) {
+            fill = style_hover_fill(theme_);
+            fg = theme_.text;
+        }
+        pill(c, seg[i].left, seg[i].top, seg[i].right, seg[i].bottom, kSetSegRadius, fill, edge);
+        txt(c, fonts_.small_strong, labels[i], seg[i].left, seg[i].top, seg[i].right, seg[i].bottom,
+            DT_CENTER, fg);
+    }
+}
+
+void MainWindow::draw_segmented2(Canvas& c, const RECT seg[2], const wchar_t* const labels[2],
+                                 int selected, Action action, bool enabled) const
+{
+    for (int i = 0; i < 2; ++i) {
+        const bool active = i == selected;
+        const bool hover = enabled && !active && hover_ == Key{ action, i };
+        const bool press = enabled && !active && pressed_ == Key{ action, i };
+        COLORREF fill = theme_.control;
+        COLORREF edge = theme_.border;
+        COLORREF fg = theme_.text2;
+        if (!enabled) {
+            if (active) {
+                fill = blend_color(theme_.accent, theme_.card, 0.55);
+                edge = kNoEdge;
+                fg = blend_color(theme_.on_accent, fill, 0.35);
+            } else {
+                fill = blend_color(theme_.control, theme_.card, 0.45);
+                edge = blend_color(theme_.border, theme_.card, 0.5);
+                fg = blend_color(theme_.text2, theme_.card, 0.45);
+            }
+        } else if (active) {
+            fill = theme_.accent;
+            edge = kNoEdge;
+            fg = theme_.on_accent;
+        } else if (press) {
+            fill = style_press_fill(theme_);
+            fg = theme_.text;
+        } else if (hover) {
+            fill = style_hover_fill(theme_);
+            fg = theme_.text;
+        }
+        pill(c, seg[i].left, seg[i].top, seg[i].right, seg[i].bottom, kSetSegRadius, fill, edge);
+        txt(c, fonts_.small_strong, labels[i], seg[i].left, seg[i].top, seg[i].right,
+            seg[i].bottom, DT_CENTER, fg);
+    }
+}
+
+void MainWindow::set_settings_scroll(int value)
+{
+    const SettingsLayout lay = settings_layout();
+    const int clamped = std::clamp(value, 0, lay.max_scroll);
+    if (clamped == settings_scroll_)
+        return;
+    settings_scroll_ = clamped;
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::ensure_settings_visible(int local_top, int local_bottom)
+{
+    const SettingsLayout lay = settings_layout();
+    const int vt = lay.viewport_top + 8;
+    const int vb = lay.viewport_bottom;
+    int s = settings_scroll_;
+    if (local_bottom - s > vb)
+        s = local_bottom - vb;
+    if (local_top - s < vt)
+        s = local_top - vt;
+    s = std::clamp(s, 0, lay.max_scroll);
+    if (s != settings_scroll_)
+        set_settings_scroll(s);
+}
+
+void MainWindow::open_app_mode_menu(int app)
 {
     if (app < 0 || app >= kAppCount)
         return;
-    if (settings_.app_start_mode[static_cast<size_t>(app)] == override_mode)
+    close_mode_menu(false);
+    dropdown_open_app_ = app;
+    settings_focus_app_ = app;
+    dropdown_active_ = std::clamp(settings_.app_start_mode[static_cast<size_t>(app)] + 1, 0, 3);
+    const SettingsLayout lay = settings_layout();
+    if (lay.menu_open)
+        ensure_settings_visible(lay.menu.top, lay.menu.bottom);
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::reset_app_start_modes()
+{
+    close_mode_menu(true);
+    bool any = false;
+    for (int i = 0; i < kAppCount; ++i) {
+        if (settings_.app_start_mode[static_cast<size_t>(i)] != -1) {
+            settings_.app_start_mode[static_cast<size_t>(i)] = -1;
+            any = true;
+        }
+    }
+    if (!any) {
+        rebuild_hot();
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
         return;
+    }
+    platform::save_settings_async(settings_);
+    for (int i = 0; i < kAppCount; ++i) {
+        auto_silent_tried_[static_cast<size_t>(i)] = false;
+        startup_wait_[static_cast<size_t>(i)] = false;
+        minimize_phase_[static_cast<size_t>(i)] = 0;
+        apply_mode_conversion(i);
+    }
+    finish_mode_change();
+}
+
+void MainWindow::create_settings_tooltip()
+{
+    if (settings_tip_hwnd_ || !hwnd_)
+        return;
+    settings_tip_hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
+                                         WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, hwnd_,
+                                         nullptr, instance_, nullptr);
+    if (!settings_tip_hwnd_)
+        return;
+    SetWindowPos(settings_tip_hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SendMessageW(settings_tip_hwnd_, TTM_SETDELAYTIME, TTDT_INITIAL, MAKELPARAM(450, 0));
+    SendMessageW(settings_tip_hwnd_, TTM_SETMAXTIPWIDTH, 0, 600);
+}
+
+void MainWindow::settings_clear_tooltips()
+{
+    if (!settings_tip_hwnd_ || !hwnd_)
+        return;
+    for (int i = 0; i < settings_tips_added_; ++i) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.hwnd = hwnd_;
+        ti.uId = static_cast<UINT_PTR>(i + 1);
+        SendMessageW(settings_tip_hwnd_, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+    settings_tips_added_ = 0;
+}
+
+void MainWindow::settings_update_tooltips(const SettingsLayout& lay)
+{
+    if (!settings_tip_hwnd_ || !hwnd_)
+        return;
+    settings_clear_tooltips();
+    if (page_ != Page::Settings)
+        return;
+    const platform::SuiteReadiness ready = platform::inspect_suite_readiness();
+    auto add = [&](const RECT& local, const std::wstring& text) {
+        if (settings_tips_added_ >= static_cast<int>(settings_tip_texts_.size()) || text.empty())
+            return;
+        const int top = static_cast<int>(local.top) - settings_scroll_;
+        const int bottom = static_cast<int>(local.bottom) - settings_scroll_;
+        if (bottom <= kSetContentViewTop || top >= set_view_bottom())
+            return;
+        std::wstring& store = settings_tip_texts_[static_cast<size_t>(settings_tips_added_)];
+        store = text;
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = hwnd_;
+        ti.uId = static_cast<UINT_PTR>(settings_tips_added_ + 1);
+        ti.rect = RECT{ S(local.left), S(top), S(local.right), S(bottom) };
+        ti.lpszText = store.data();
+        if (SendMessageW(settings_tip_hwnd_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti)))
+            ++settings_tips_added_;
+    };
+    add(lay.ready_install_path, ready.exe_dir);
+    add(lay.ready_data_path, ready.data_dir);
+    add(lay.data_path, platform::suite_data_dir());
+}
+
+void MainWindow::set_app_start_mode(int app, int override_mode)
+{
+    close_mode_menu(true);
+    if (app < 0 || app >= kAppCount)
+        return;
+    if (settings_.app_start_mode[static_cast<size_t>(app)] == override_mode) {
+        rebuild_hot();
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
     settings_.app_start_mode[static_cast<size_t>(app)] = override_mode;
-    platform::save_settings(settings_);
+    platform::save_settings_async(settings_);
     auto_silent_tried_[static_cast<size_t>(app)] = false;
     startup_wait_[static_cast<size_t>(app)] = false;
     minimize_phase_[static_cast<size_t>(app)] = 0;
@@ -2099,6 +2811,11 @@ void MainWindow::finish_mode_change()
         show_startup_splash();
     else
         startup_wait_.fill(false);
+    if (page_ == Page::Settings && settings_expander_open_) {
+        const SettingsLayout lay = settings_layout();
+        if (lay.customized_count > 0)
+            ensure_settings_visible(lay.reset_button.top, lay.reset_button.bottom);
+    }
     rebuild_hot();
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2108,6 +2825,13 @@ void MainWindow::finish_mode_change()
 
 void MainWindow::activate(const Hot& hot)
 {
+    // Any action other than the start-mode dropdowns closes an open popup
+    // first (and rebuilds hots so the action hits the real surface below).
+    if (dropdown_open_app_ >= 0 && hot.action != Action::OpenAppStartMode &&
+        hot.action != Action::SetAppStartMode) {
+        close_mode_menu(false);
+        rebuild_hot();
+    }
     if (busy() && hot.action != Action::CancelJob && hot.action != Action::NavHome && hot.action != Action::NavApp &&
         hot.action != Action::NavSettings) {
         // While a job is active only navigation and cancel are accepted; hots
@@ -2116,6 +2840,7 @@ void MainWindow::activate(const Hot& hot)
     switch (hot.action) {
     case Action::NavHome:
         page_ = Page::Home;
+        close_mode_menu(false);
         confirm_uninstall_ = false;
         confirm_mon_reset_ = false;
         confirm_apm_reset_ = false;
@@ -2146,6 +2871,7 @@ void MainWindow::activate(const Hot& hot)
         break;
     case Action::NavSettings:
         page_ = Page::Settings;
+        close_mode_menu(false);
         confirm_uninstall_ = false;
         confirm_mon_reset_ = false;
         confirm_apm_reset_ = false;
@@ -2250,13 +2976,65 @@ void MainWindow::activate(const Hot& hot)
     case Action::ToggleStartupChecks:
         toggle_setting(false);
         break;
+    case Action::ToggleCloseToTray:
+        toggle_close_to_tray();
+        break;
+    case Action::ToggleDock:
+        toggle_dock();
+        break;
+    case Action::SetDockBackground:
+        set_dock_background(hot.arg);
+        break;
+    case Action::SetDockMode:
+        set_dock_mode(hot.arg);
+        break;
+    case Action::ToggleCustomizeApps: {
+        settings_expander_open_ = !settings_expander_open_;
+        const SettingsLayout lay = settings_layout();
+        if (settings_expander_open_) {
+            int expander_bottom = lay.empty_row.bottom;
+            if (lay.installed_count > 0) {
+                const int last_app = lay.installed[static_cast<size_t>(lay.installed_count - 1)];
+                expander_bottom = lay.app_row[static_cast<size_t>(last_app)].bottom;
+                if (lay.customized_count > 0)
+                    expander_bottom = lay.reset_row.bottom;
+            }
+            ensure_settings_visible(lay.expander_row.top, expander_bottom);
+        } else {
+            set_settings_scroll(std::min(settings_scroll_, lay.max_scroll));
+        }
+        rebuild_hot();
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    }
+    case Action::ResetAppStartModes:
+        reset_app_start_modes();
+        break;
     case Action::SetStartMode:
         set_start_mode(static_cast<core::StartMode>(std::max(0, std::min(2, hot.arg))));
         break;
+    case Action::OpenAppStartMode: {
+        const int app = hot.arg;
+        if (app < 0 || app >= kAppCount)
+            break;
+        if (dropdown_open_app_ == app) {
+            close_mode_menu(false);
+            rebuild_hot();
+        } else {
+            open_app_mode_menu(app);
+        }
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    }
     case Action::SetAppStartMode: {
         // arg encodes app * 4 + choice (0=Auto, 1=Silent, 2=Minimized, 3=Off).
         const int app = hot.arg / 4;
         const int choice = hot.arg % 4;
+        settings_focus_app_ = app;
+        dropdown_open_app_ = -1;
+        dropdown_active_ = choice;
         set_app_start_mode(app, choice == 0 ? -1 : choice - 1);
         break;
     }
@@ -2564,11 +3342,13 @@ void MainWindow::rebuild_hot()
         slider_rect_[i] = RECT{};
     }
     add_hot(6, 64, 78, 118, Action::NavHome, 0);
+    const int sb_step = sidebar_step();
+    const int sb_item_h = sidebar_item_h();
     for (int i = 0; i < kAppCount; ++i) {
-        const int y = kSidebarAppTop + i * kSidebarItemStep;
-        add_hot(6, y, 78, y + kSidebarItemH, Action::NavApp, i);
+        const int y = kSidebarAppTop + i * sb_step;
+        add_hot(6, y, 78, y + sb_item_h, Action::NavApp, i);
     }
-    add_hot(6, kSidebarSettingsTop, 78, kSidebarSettingsBottom, Action::NavSettings, 0);
+    add_hot(6, sidebar_settings_top(), 78, sidebar_settings_bottom(), Action::NavSettings, 0);
 
     if (page_ == Page::Home) {
         int pl = 0, pt = 0, pw = 0, ph = 0, sl = 0, st = 0, sw = 0, sh = 0;
@@ -2581,13 +3361,17 @@ void MainWindow::rebuild_hot()
             add_hot(sl, st, sl + sw, st + sh, Action::CheckUpdates, 0);
 
         const int grid_top = kHomeGridTop;
-        const int card_w = kHomeCardW;
+        const int cols = home_columns();
+        const int card_w = home_card_w();
+        const int card_h = home_card_h();
+        const int card_step = home_card_step();
+        const int cx = content_x();
         for (int i = 0; i < kAppCount; ++i) {
-            const int col = i % 2;
-            const int row = i / 2;
-            const int x = kContentX + col * (card_w + 12);
-            const int y = grid_top + row * kHomeCardStep;
-            add_hot(x, y, x + card_w, y + kHomeCardH, Action::CardOpen, i);
+            const int col = i % cols;
+            const int row = i / cols;
+            const int x = cx + col * (card_w + 12);
+            const int y = grid_top + row * card_step;
+            add_hot(x, y, x + card_w, y + card_h, Action::CardOpen, i);
             if (card_action_enabled(i)) {
                 const int bl = x + card_w - 16 - 82;
                 add_hot(bl, y + 12, bl + 82, y + 42, Action::CardAction, i);
@@ -2624,7 +3408,7 @@ void MainWindow::rebuild_hot()
             if (enabled) {
                 const std::wstring label = installed ? (st.window_visible ? L"Close" : L"Open") : L"Install";
                 const int bw = std::max(104, text_w(fonts_.button, label) + 44);
-                const int bl = kContentX + kContentW - bw;
+                const int bl = content_x() + content_w() - bw;
                 const Action action = installed ? (st.window_visible ? Action::CloseApp : Action::OpenApp)
                                                 : Action::InstallApp;
                 add_hot(bl, 20, bl + bw, 58, action, app);
@@ -2636,7 +3420,7 @@ void MainWindow::rebuild_hot()
             const RowBtn rb = row_update_button(app);
             if (rb.visible && rb.enabled) {
                 const int bw = std::max(76, text_w(fonts_.button, rb.label) + 34);
-                const int bl = kContentX + kContentW - 16 - bw;
+                const int bl = content_x() + content_w() - 16 - bw;
                 add_hot(bl, y + 17, bl + bw, y + 47, rb.action, app);
             }
         }
@@ -2644,12 +3428,12 @@ void MainWindow::rebuild_hot()
         if (st.installed.installed && !st.installed.install_dir.empty()) {
             const std::wstring label = L"Open folder";
             const int bw = std::max(76, text_w(fonts_.button, label) + 34);
-            const int bl = kContentX + kContentW - 16 - bw;
+            const int bl = content_x() + content_w() - 16 - bw;
             add_hot(bl, y + 17, bl + bw, y + 47, Action::OpenFolder, app);
             y += 72;
         }
         if (st.installed.installed) {
-            const int rowR = kContentX + kContentW - 16;
+            const int rowR = content_x() + content_w() - 16;
             if (confirm_uninstall_) {
                 if (!busy()) {
                     const std::wstring confirm = L"Uninstall";
@@ -2670,65 +3454,65 @@ void MainWindow::rebuild_hot()
             y += 72;
         }
     } else if (page_ == Page::Settings) {
-        const int left_x = kContentX;
-        const int left_w = kSetLeftW;
-        const int right_x = kSetRightX;
-        const int right_w = kSetRightW;
-        static const Action kToggleActions[2] = { Action::ToggleStartup, Action::ToggleStartupChecks };
-        for (int i = 0; i < 2; ++i) {
-            const int y = kSetCardY + kSetPrefPad + i * kSetPrefRowH;
-            add_hot(left_x, y, left_x + left_w, y + kSetPrefRowH, kToggleActions[i], 0);
-        }
-        {
-            const int y = kSetCardY + kSetPrefPad + 2 * kSetPrefRowH;
-            const int seg_w = 64, seg_gap = 6;
-            const int group_l = left_x + left_w - 18 - (3 * seg_w + 2 * seg_gap);
-            const int group_y = y + (kSetPrefRowH - 30) / 2;
-            for (int i = 0; i < 3; ++i) {
-                const int l = group_l + i * (seg_w + seg_gap);
-                add_hot(l, group_y, l + seg_w, group_y + 30, Action::SetStartMode, i);
+        SettingsLayout L = settings_layout();
+        if (settings_scroll_ > L.max_scroll)
+            settings_scroll_ = L.max_scroll;
+        if (settings_scroll_ < 0)
+            settings_scroll_ = 0;
+        auto add_content = [&](const RECT& r, Action action, int arg = 0) {
+            int top = static_cast<int>(r.top) - settings_scroll_;
+            int bottom = static_cast<int>(r.bottom) - settings_scroll_;
+            if (bottom <= L.viewport_top || top >= L.viewport_bottom)
+                return;
+            top = std::max(top, L.viewport_top);
+            bottom = std::min(bottom, L.viewport_bottom);
+            if (bottom > top)
+                add_hot(r.left, top, r.right, bottom, action, arg);
+        };
+        add_content(L.startup_win_row, Action::ToggleStartup);
+        add_content(L.checks_row, Action::ToggleStartupChecks);
+        add_content(L.close_tray_row, Action::ToggleCloseToTray);
+        for (int i = 0; i < 3; ++i)
+            add_content(L.start_mode_seg[i], Action::SetStartMode, i);
+        add_content(L.expander_row, Action::ToggleCustomizeApps);
+        if (L.expander_open) {
+            for (int k = 0; k < L.installed_count; ++k) {
+                const int app = L.installed[static_cast<size_t>(k)];
+                const RECT& row = L.app_row[static_cast<size_t>(app)];
+                const RECT& ctl = L.app_ctl[static_cast<size_t>(app)];
+                add_content(ctl, Action::OpenAppStartMode, app);
+                add_content(RECT{ row.left, row.top, ctl.left - 4, row.bottom },
+                            Action::OpenAppStartMode, app);
             }
+            if (L.customized_count > 0)
+                add_content(L.reset_button, Action::ResetAppStartModes);
         }
-        {
-            const int group_l =
-                left_x + left_w - 18 - (4 * kSetAppSegW + 3 * kSetAppSegGap);
-            for (int app = 0; app < kAppCount; ++app) {
-                const int ry = kSetAppsY + kSetAppsPad + app * kSetAppRowH;
-                const int seg_y = ry + (kSetAppRowH - kSetAppSegH) / 2;
-                for (int choice = 0; choice < 4; ++choice) {
-                    const int l = group_l + choice * (kSetAppSegW + kSetAppSegGap);
-                    add_hot(l, seg_y, l + kSetAppSegW, seg_y + kSetAppSegH,
-                            Action::SetAppStartMode, app * 4 + choice);
-                }
-            }
+        add_content(L.dock_row, Action::ToggleDock);
+        if (settings_.show_dock) {
+            for (int i = 0; i < 2; ++i)
+                add_content(L.dock_mode_seg[i], Action::SetDockMode, i);
+            for (int i = 0; i < 3; ++i)
+                add_content(L.dock_bg_seg[i], Action::SetDockBackground, i);
         }
-        {
-            const std::wstring label = suite_update_label();
-            const int bw = std::max(120, text_w(fonts_.button, label) + 34);
-            const int bl = right_x + right_w - 16 - bw;
-            if (suite_update_enabled())
-                add_hot(bl, kSetUpdateY + 118, bl + bw, kSetUpdateY + 150,
-                        Action::SuiteUpdateAction, 0);
+        if (suite_update_enabled())
+            add_content(L.update_action, Action::SuiteUpdateAction);
+        add_content(L.data_action, Action::OpenDataFolder);
+        add_content(L.github_action, Action::OpenGithub);
+        if (L.menu_open) {
+            // Popup items are registered last so they win over the rows
+            // underneath the overlay.
+            for (int choice = 0; choice < 4; ++choice)
+                add_content(L.item[choice], Action::SetAppStartMode, L.menu_app * 4 + choice);
         }
-        {
-            const std::wstring label = L"Open folder";
-            const int bw = std::max(76, text_w(fonts_.button, label) + 34);
-            const int bl = right_x + right_w - 16 - bw;
-            add_hot(bl, kSetLinkY + 13, bl + bw, kSetLinkY + 43, Action::OpenDataFolder, 0);
-        }
-        {
-            const std::wstring label = L"Open";
-            const int bw = std::max(72, text_w(fonts_.button, label) + 34);
-            const int y = kSetLinkY + kSetLinkH + kSetLinkGap;
-            const int bl = right_x + right_w - 16 - bw;
-            add_hot(bl, y + 13, bl + bw, y + 43, Action::OpenGithub, 0);
-        }
+        settings_update_tooltips(L);
     }
+    if (page_ != Page::Settings)
+        settings_clear_tooltips();
 
     if (job_active_ && job_type_ == JobType::Install && job_percent_ >= 0 && !job_cancel_.load()) {
         const int bw = 70;
-        const int bl = kContentX + kContentW - 16 - bw;
-        add_hot(bl, kStripTop + 8, bl + bw, kStripTop + 36, Action::CancelJob, 0);
+        const int bl = content_x() + content_w() - 16 - bw;
+        add_hot(bl, strip_top() + 8, bl + bw, strip_top() + 36, Action::CancelJob, 0);
     }
 }
 
@@ -2740,7 +3524,7 @@ void MainWindow::hero_rects(int& pl, int& pt, int& pw, int& ph, bool& p_enabled,
     pt = hero_top + 41;
     st = pt;
     sh = 34;
-    const int right = kContentX + kContentW - 20;
+    const int right = content_x() + content_w() - 20;
     bool is_check = false;
     p_enabled = true;
     label = hero_primary_label(p_enabled, is_check);
@@ -2865,7 +3649,7 @@ void MainWindow::paint_slider(Canvas& c, const CtrlSlider& s)
 
 void MainWindow::paint_controls(Canvas& c, int app, const CtrlLayout& cl)
 {
-    const int cx = kContentX;
+    const int cx = content_x();
     const int cw = 324;
     const int x0 = cx + 12;
     const int right = cx + cw - 12;
@@ -3217,12 +4001,14 @@ void MainWindow::paint_sidebar(Canvas& c)
     paint_sidebar_item(c, 6, 64, 78, 118, -1, L"Home", 0, page_ == Page::Home,
                        hover_ == Key{ Action::NavHome, 0 });
     c.fill_rect(S(26), S(126), S(58), S(127), theme_.border);
+    const int step = sidebar_step();
+    const int item_h = sidebar_item_h();
     for (int i = 0; i < kAppCount; ++i) {
-        const int y = kSidebarAppTop + i * kSidebarItemStep;
-        paint_sidebar_item(c, 6, y, 78, y + kSidebarItemH, i, kShort[i], -1,
+        const int y = kSidebarAppTop + i * step;
+        paint_sidebar_item(c, 6, y, 78, y + item_h, i, kShort[i], -1,
                            page_ == Page::App && page_app_ == i, hover_ == Key{ Action::NavApp, i });
     }
-    paint_sidebar_item(c, 6, kSidebarSettingsTop, 78, kSidebarSettingsBottom, -1, L"Settings", 1,
+    paint_sidebar_item(c, 6, sidebar_settings_top(), 78, sidebar_settings_bottom(), -1, L"Settings", 1,
                        page_ == Page::Settings, hover_ == Key{ Action::NavSettings, 0 });
 }
 
@@ -3235,15 +4021,23 @@ void MainWindow::paint_sidebar_item(Canvas& c, int l, int t, int r, int b, int a
         pill(c, l, t, r, b, 10, style_hover_fill(theme_), kNoEdge);
 
     const COLORREF fg = active ? theme_.accent : (hover ? theme_.text : theme_.text2);
+    const int h = b - t;
+    const bool compact = h < 52;
     if (app >= 0) {
         const int cx = (l + r) / 2;
-        icons_.draw(c, AppIcons::app_resource(app), S(cx - 13), S(t + 8), S(26), apps_[app].installed.installed);
+        const int isz = compact ? 20 : 26;
+        const int iy = compact ? t + 4 : t + 8;
+        icons_.draw(c, AppIcons::app_resource(app), S(cx - isz / 2), S(iy), S(isz),
+                    apps_[app].installed.installed);
     } else if (icon_kind == 0) {
-        txt(c, fonts_.icons_large, kGlyphHome, l, t + 9, r, t + 33, DT_CENTER, fg);
+        txt(c, fonts_.icons_large, kGlyphHome, l, compact ? t + 3 : t + 9, r,
+            compact ? t + 27 : t + 33, DT_CENTER, fg);
     } else {
-        txt(c, fonts_.icons_large, kGlyphSettings, l, t + 9, r, t + 33, DT_CENTER, fg);
+        txt(c, fonts_.icons_large, kGlyphSettings, l, compact ? t + 3 : t + 9, r,
+            compact ? t + 27 : t + 33, DT_CENTER, fg);
     }
-    txt(c, fonts_.label, label, l, t + 35, r, t + 49, DT_CENTER, fg);
+    txt(c, fonts_.label, label, l, compact ? t + 28 : t + 35, r,
+        compact ? t + h - 2 : t + 49, DT_CENTER, fg);
 }
 
 void MainWindow::draw_glyph_button(Canvas& c, int l, int t, int size, const wchar_t* glyph, Key key)
@@ -3256,8 +4050,8 @@ void MainWindow::draw_glyph_button(Canvas& c, int l, int t, int size, const wcha
 
 void MainWindow::paint_home(Canvas& c)
 {
-    const int cx = kContentX;
-    const int cw = kContentW;
+    const int cx = content_x();
+    const int cw = content_w();
     const int hero_top = 72;
 
     txt(c, fonts_.page_title, L"Home", cx, 16, cx + 400, 44, DT_LEFT, theme_.text);
@@ -3282,17 +4076,20 @@ void MainWindow::paint_home(Canvas& c)
     if (has_s)
         draw_button(c, sl, st, sw, sh, L"Check", ButtonStyle::Secondary, Key{ Action::CheckUpdates, 0 }, !s_en);
 
-    // App cards (compact grid: 8 apps = 4 rows above the status strip)
+    // App cards (responsive grid: 1/2/3 columns fit the current client width
+    // and height above the status strip)
     const int grid_top = kHomeGridTop;
-    const int card_w = kHomeCardW;
-    const int card_h = kHomeCardH;
+    const int cols = home_columns();
+    const int card_w = home_card_w();
+    const int card_h = home_card_h();
+    const int card_step = home_card_step();
     for (int i = 0; i < kAppCount; ++i) {
         const core::AppInfo& info = core::app_at(i);
         const AppState& st = apps_[i];
-        const int col = i % 2;
-        const int row = i / 2;
+        const int col = i % cols;
+        const int row = i / cols;
         const int x = cx + col * (card_w + 12);
-        const int y = grid_top + row * kHomeCardStep;
+        const int y = grid_top + row * card_step;
         const bool installed = st.installed.installed;
         const bool card_hover = hover_ == Key{ Action::CardOpen, i };
 
@@ -3339,8 +4136,8 @@ void MainWindow::paint_home(Canvas& c)
 
 void MainWindow::paint_app_page(Canvas& c)
 {
-    const int cx = kContentX;
-    const int cw = kContentW;
+    const int cx = content_x();
+    const int cw = content_w();
     const int app = page_app_;
     const core::AppInfo& info = core::app_at(app);
     const AppState& st = apps_[app];
@@ -3562,212 +4359,327 @@ void MainWindow::paint_app_page(Canvas& c)
 
 void MainWindow::paint_settings(Canvas& c)
 {
-    const int left_x = kContentX;
-    const int left_w = kSetLeftW;
-    const int right_x = kSetRightX;
-    const int right_w = kSetRightW;
+    const SettingsLayout L = settings_layout();
+    const int left_x = content_x();
+    const int right_x = static_cast<int>(L.update_card.left);
+    const bool stacked = set_right_x() == left_x;
+    const int scroll = std::clamp(settings_scroll_, 0, L.max_scroll);
 
-    txt(c, fonts_.page_title, L"Settings", kContentX, 16, kContentX + 400, 44, DT_LEFT, theme_.text);
-    txt(c, fonts_.small,
-        core::suite_identity(platform::suite_dev_mode()).version_label +
-            L" \u00B7 Preferences, updates and readiness",
-        kContentX, 42, kContentX + 620, 60, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
-
+    auto draw_header = [&]() {
+        txt(c, fonts_.page_title, L"Settings", left_x, 16, left_x + 400, 44, DT_LEFT, theme_.text);
+        txt(c, fonts_.small,
+            core::suite_identity(platform::suite_dev_mode()).version_label +
+                L" \u00B7 Preferences, updates and readiness",
+            left_x, 42, left_x + std::min(620, content_w()), 60, DT_LEFT | DT_END_ELLIPSIS,
+            theme_.text2);
+    };
     auto draw_switch = [&](int x, int y, bool on) {
         const COLORREF track = on ? theme_.accent : blend_color(theme_.control, theme_.text2, 0.55);
         pill(c, x, y, x + 42, y + 24, 12, track, on ? kNoEdge : theme_.border);
         c.fill_circle(S(x + (on ? 30 : 12)), S(y + 12), S(8), kOnSolid);
     };
-
-    txt(c, fonts_.label, L"PREFERENCES", left_x + 4, 76, left_x + left_w - 4, 90, DT_LEFT, theme_.text2);
-    txt(c, fonts_.label, L"LIGHTSUITE", right_x + 4, 76, right_x + right_w - 4, 90, DT_LEFT, theme_.text2);
-
-    // ---- Left column: one preferences card with generous 64px rows --------
-    pill(c, left_x, kSetCardY, left_x + left_w, kSetCardY + kSetPrefsH, 12, theme_.card, theme_.border);
-    for (int i = 0; i < 3; ++i) {
-        const int row_y = kSetCardY + kSetPrefPad + i * kSetPrefRowH;
-        const bool toggle_row = i < 2;
-        const Action row_action = i == 0 ? Action::ToggleStartup : Action::ToggleStartupChecks;
-        const bool hover = toggle_row && hover_ == Key{ row_action, 0 };
-        if (hover)
-            pill(c, left_x + 6, row_y + 4, left_x + left_w - 6, row_y + kSetPrefRowH - 4, 8,
+    auto draw_card_header = [&](const RECT& card, const wchar_t* glyph, const wchar_t* title) {
+        draw_glyph_tile(c, static_cast<int>(card.left) + 16, static_cast<int>(card.top) + 8, glyph);
+        txt(c, fonts_.card_title, title, static_cast<int>(card.left) + 64,
+            static_cast<int>(card.top) + 16, static_cast<int>(card.right) - 16,
+            static_cast<int>(card.top) + 38, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+    };
+    auto row_hover = [&](const RECT& row, Key key) {
+        if (hover_ == key)
+            pill(c, static_cast<int>(row.left) + 6, static_cast<int>(row.top) + 4,
+                 static_cast<int>(row.right) - 6, static_cast<int>(row.bottom) - 4, 8,
                  style_hover_card(theme_), kNoEdge);
-        const wchar_t* glyph = i == 0 ? kGlyphStartup : (i == 1 ? kGlyphSync : kGlyphApp);
-        draw_glyph_tile(c, left_x + 16, row_y + (kSetPrefRowH - 34) / 2, glyph);
-
-        std::wstring title, line;
-        if (i == 0) {
-            title = L"Start with Windows";
-            line = L"Open LightSuite minimized to the tray when you sign in.";
-        } else if (i == 1) {
-            title = L"Check for updates on start";
-            line = L"Look for new app and LightSuite releases when LightSuite opens.";
-        } else {
-            title = L"Start installed apps";
-            line = L"Tray, taskbar or off.";
-        }
-        txt(c, fonts_.card_title, title, left_x + 64, row_y + 12, left_x + left_w - 18, row_y + 32,
+    };
+    auto row_label = [&](const RECT& row, const wchar_t* glyph, const wchar_t* title, const wchar_t* line,
+                         int text_r) {
+        const int ry = static_cast<int>(row.top);
+        draw_glyph_tile(c, static_cast<int>(row.left) + 16, ry + (kSetRowH - 34) / 2, glyph);
+        txt(c, fonts_.card_title, title, static_cast<int>(row.left) + 64, ry + 8, text_r, ry + 28,
             DT_LEFT | DT_END_ELLIPSIS, theme_.text);
-        int text_r = left_x + left_w - 18;
-        if (i == 2) {
-            const int seg_w = 64, seg_gap = 6;
-            const int group_l = left_x + left_w - 18 - (3 * seg_w + 2 * seg_gap);
-            const int group_y = row_y + (kSetPrefRowH - 30) / 2;
-            static const wchar_t* const kModes[3] = { L"Silent", L"Minimized", L"Off" };
-            const int current = settings_.start_mode == core::StartMode::Minimized
-                                    ? 1
-                                    : (settings_.start_mode == core::StartMode::Off ? 2 : 0);
-            text_r = group_l - 12;
-            for (int s = 0; s < 3; ++s) {
-                const int l = group_l + s * (seg_w + seg_gap);
-                const bool active = s == current;
-                const bool seg_hover = !active && hover_ == Key{ Action::SetStartMode, s };
-                if (active)
-                    pill(c, l, group_y, l + seg_w, group_y + 30, 8, theme_.accent, kNoEdge);
-                else
-                    pill(c, l, group_y, l + seg_w, group_y + 30, 8,
-                         seg_hover ? style_hover_fill(theme_) : theme_.control, theme_.border);
-                txt(c, fonts_.small_strong, kModes[s], l, group_y, l + seg_w, group_y + 30, DT_CENTER,
-                    active ? theme_.on_accent : theme_.text2);
-            }
-        } else {
-            const bool on = i == 0 ? settings_.start_with_windows : settings_.check_updates_on_start;
-            const int toggle_x = left_x + left_w - 18 - 42;
-            const int toggle_y = row_y + (kSetPrefRowH - 24) / 2;
-            draw_switch(toggle_x, toggle_y, on);
-            text_r = toggle_x - 12;
-        }
-        txt(c, fonts_.small, line, left_x + 64, row_y + 34, text_r, row_y + 52,
+        txt(c, fonts_.small, line, static_cast<int>(row.left) + 64, ry + 30, text_r, ry + 46,
             DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
-        if (i < 2)
-            c.fill_rect(S(left_x + 16), S(row_y + kSetPrefRowH - 1), S(left_x + left_w - 16),
-                        S(row_y + kSetPrefRowH), blend_color(theme_.card, theme_.border, 0.65));
-    }
+    };
+    auto row_divider = [&](const RECT& row) {
+        c.fill_rect(S(row.left + 16), S(row.bottom - 1), S(row.right - 16), S(row.bottom),
+                    blend_color(theme_.card, theme_.border, 0.65));
+    };
 
-    // Per-app start-mode card (Auto | Silent | Minimized | Off).
+    draw_header();
+    c.set_scroll_px(0, S(scroll));
+
+    txt(c, fonts_.label, L"PREFERENCES", left_x + 4, 76, left_x + set_left_w() - 4, 90, DT_LEFT,
+        theme_.text2);
+    const int right_label_y = stacked ? static_cast<int>(L.update_card.top) - 24 : 76;
+    txt(c, fonts_.label, L"LIGHTSUITE", right_x + 4, right_label_y, right_x + set_right_w() - 4,
+        right_label_y + 14, DT_LEFT, theme_.text2);
+
+    // ---- Left column: Startup card ----------------------------------------
     {
-        pill(c, left_x, kSetAppsY, left_x + left_w, kSetAppsY + kSetAppsH, 12, theme_.card,
-             theme_.border);
-        static const wchar_t* const kAppModes[4] = { L"Auto", L"Silent", L"Minimized", L"Off" };
-        const int group_l =
-            left_x + left_w - 18 - (4 * kSetAppSegW + 3 * kSetAppSegGap);
-        for (int app = 0; app < kAppCount; ++app) {
-            const int ry = kSetAppsY + kSetAppsPad + app * kSetAppRowH;
-            const core::AppInfo& info = core::app_at(app);
-            icons_.draw(c, AppIcons::app_resource(app), S(left_x + 16), S(ry + (kSetAppRowH - 20) / 2),
-                        S(20), apps_[static_cast<size_t>(app)].installed.installed);
-            txt(c, fonts_.body_strong, info.name, left_x + 48, ry, group_l - 12, ry + kSetAppRowH,
+        const RECT& card = L.startup_card;
+        const int card_l = static_cast<int>(card.left);
+        const int card_r = static_cast<int>(card.right);
+        const int inner_r = card_r - kSetCardPadX;
+        pill(c, card_l, static_cast<int>(card.top), card_r, static_cast<int>(card.bottom), 12,
+             theme_.card, theme_.border);
+        draw_card_header(card, kGlyphStartup, L"Startup");
+
+        // Start with Windows
+        {
+            const RECT& row = L.startup_win_row;
+            row_hover(row, Key{ Action::ToggleStartup, 0 });
+            const int toggle_x = inner_r - 42;
+            const int text_r = toggle_x - 12;
+            row_label(row, kGlyphStartup, L"Start with Windows",
+                      L"Open LightSuite minimized to the tray when you sign in.", text_r);
+            draw_switch(toggle_x, static_cast<int>(row.top) + (kSetRowH - 24) / 2,
+                        settings_.start_with_windows);
+        }
+        row_divider(L.startup_win_row);
+        // Check for updates on start
+        {
+            const RECT& row = L.checks_row;
+            row_hover(row, Key{ Action::ToggleStartupChecks, 0 });
+            const int toggle_x = inner_r - 42;
+            const int text_r = toggle_x - 12;
+            row_label(row, kGlyphSync, L"Check for updates on start",
+                      L"Look for new app and LightSuite releases on start.", text_r);
+            draw_switch(toggle_x, static_cast<int>(row.top) + (kSetRowH - 24) / 2,
+                        settings_.check_updates_on_start);
+        }
+        row_divider(L.checks_row);
+        // Close to tray (explicit opt-in; default off = close exits)
+        {
+            const RECT& row = L.close_tray_row;
+            row_hover(row, Key{ Action::ToggleCloseToTray, 0 });
+            const int toggle_x = inner_r - 42;
+            const int text_r = toggle_x - 12;
+            row_label(row, kGlyphSettings, L"Close to tray",
+                      L"Keep LightSuite running in the tray when you close the window.", text_r);
+            draw_switch(toggle_x, static_cast<int>(row.top) + (kSetRowH - 24) / 2,
+                        settings_.close_to_tray);
+        }
+        row_divider(L.close_tray_row);
+        // Start installed apps (single global segmented control)
+        {
+            const RECT& row = L.startapps_row;
+            static const wchar_t* const kLabels[3] = { L"Silent", L"Minimized", L"Off" };
+            const int selected = settings_.start_mode == core::StartMode::Minimized
+                                     ? 1
+                                     : (settings_.start_mode == core::StartMode::Off ? 2 : 0);
+            const int text_r = static_cast<int>(L.start_mode_seg[0].left) - 10;
+            row_label(row, kGlyphApp, L"Start installed apps", L"Tray, taskbar, or off.", text_r);
+            draw_segmented(c, L.start_mode_seg, kLabels, selected, Action::SetStartMode, true);
+        }
+        row_divider(L.startapps_row);
+        // Collapsed-by-default per-app expander
+        {
+            const RECT& row = L.expander_row;
+            const int rl = static_cast<int>(row.left);
+            const int rr = static_cast<int>(row.right);
+            const int rt = static_cast<int>(row.top);
+            const int rb = static_cast<int>(row.bottom);
+            if (hover_ == Key{ Action::ToggleCustomizeApps, 0 })
+                pill(c, rl + 6, rt + 2, rr - 6, rb - 2, 4, style_hover_fill(theme_), kNoEdge);
+            const wchar_t* chev = L.expander_open ? L"\uE70D" : L"\uE76C";
+            txt(c, fonts_.icons_small, chev, rl + 20, rt, rl + 38, rb, DT_CENTER, theme_.accent);
+            txt(c, fonts_.body_strong, L"Customize per app", rl + 46, rt, rr - 140, rb,
                 DT_LEFT | DT_END_ELLIPSIS, theme_.text);
-            const int current = settings_.app_start_mode[static_cast<size_t>(app)] + 1;
-            const int seg_y = ry + (kSetAppRowH - kSetAppSegH) / 2;
-            for (int choice = 0; choice < 4; ++choice) {
-                const int l = group_l + choice * (kSetAppSegW + kSetAppSegGap);
-                const bool active = choice == current;
-                const bool seg_hover =
-                    !active && hover_ == Key{ Action::SetAppStartMode, app * 4 + choice };
-                if (active)
-                    pill(c, l, seg_y, l + kSetAppSegW, seg_y + kSetAppSegH, 6, theme_.accent, kNoEdge);
-                else
-                    pill(c, l, seg_y, l + kSetAppSegW, seg_y + kSetAppSegH, 6,
-                         seg_hover ? style_hover_fill(theme_) : theme_.control, theme_.border);
-                txt(c, fonts_.small_strong, kAppModes[choice], l, seg_y, l + kSetAppSegW,
-                    seg_y + kSetAppSegH, DT_CENTER, active ? theme_.on_accent : theme_.text2);
+            const std::wstring summary =
+                L.customized_count > 0
+                    ? std::to_wstring(L.customized_count) + L" customized"
+                    : std::wstring(L"All use the default");
+            txt(c, fonts_.small, summary, rl + 180, rt, rr - 16, rb, DT_RIGHT | DT_END_ELLIPSIS,
+                L.customized_count > 0 ? theme_.accent : theme_.text2);
+        }
+        if (L.expander_open) {
+            if (L.installed_count == 0) {
+                txt(c, fonts_.small, L"No installed apps.", static_cast<int>(L.empty_row.left) + 64,
+                    static_cast<int>(L.empty_row.top), static_cast<int>(L.empty_row.right) - 16,
+                    static_cast<int>(L.empty_row.bottom), DT_LEFT, theme_.text2);
+            }
+            for (int k = 0; k < L.installed_count; ++k) {
+                const int app = L.installed[static_cast<size_t>(k)];
+                const RECT& row = L.app_row[static_cast<size_t>(app)];
+                const RECT& ctl = L.app_ctl[static_cast<size_t>(app)];
+                const int rl = static_cast<int>(row.left);
+                const int rt = static_cast<int>(row.top);
+                const int rr = static_cast<int>(row.right);
+                const int rb = static_cast<int>(row.bottom);
+                const int ov = settings_.app_start_mode[static_cast<size_t>(app)];
+                const bool customized = ov >= 0 && ov <= 2;
+                const bool open = L.menu_open && L.menu_app == app;
+                const bool hover = hover_ == Key{ Action::OpenAppStartMode, app };
+                if (customized)
+                    pill(c, rl, rt + 1, rr, rb - 1, 4,
+                         hover ? style_selected_focus_card(theme_) : style_current_row(theme_), kNoEdge);
+                else if (hover)
+                    pill(c, rl, rt + 1, rr, rb - 1, 4, style_hover_fill(theme_), kNoEdge);
+                if (customized)
+                    c.round_fill(S(rl + 2), S(rt + 8), S(rl + 5), S(rb - 8), S(1.5), theme_.accent);
+                icons_.draw(c, AppIcons::app_resource(app), S(rl + 14), S(rt + (kSetAppRowH - 20) / 2),
+                            S(20), true);
+                const core::AppInfo& info = core::app_at(app);
+                txt(c, fonts_.body_strong, info.name, rl + 44, rt, static_cast<int>(ctl.left) - 10, rb,
+                    DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+                const COLORREF fill = (open || hover) ? style_hover_fill(theme_) : theme_.control;
+                const COLORREF edge = (open || settings_focus_app_ == app) ? theme_.accent : theme_.border;
+                pill(c, ctl.left, ctl.top, ctl.right, ctl.bottom, kSetSegRadius, fill, edge);
+                txt(c, fonts_.small_strong, app_mode_control_label(settings_, app),
+                    static_cast<int>(ctl.left) + 10, static_cast<int>(ctl.top),
+                    static_cast<int>(ctl.right) - 24, static_cast<int>(ctl.bottom),
+                    DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+                txt(c, fonts_.icons_small, kGlyphChevronDown, static_cast<int>(ctl.right) - 24,
+                    static_cast<int>(ctl.top), static_cast<int>(ctl.right) - 8,
+                    static_cast<int>(ctl.bottom), DT_CENTER,
+                    (open || settings_focus_app_ == app) ? theme_.accent : theme_.text2);
+            }
+            if (L.customized_count > 0) {
+                const int bw = static_cast<int>(L.reset_button.right - L.reset_button.left);
+                draw_button(c, static_cast<int>(L.reset_button.left),
+                            static_cast<int>(L.reset_button.top), bw, 32, L"Reset all",
+                            ButtonStyle::Secondary, Key{ Action::ResetAppStartModes, 0 }, false);
             }
         }
     }
 
-    // ---- Right column: LightSuite updates + readiness ----------------------
-    const int up_y = kSetUpdateY;
-    pill(c, right_x, up_y, right_x + right_w, up_y + kSetUpdateH, 12, theme_.card, theme_.border);
-    draw_glyph_tile(c, right_x + 16, up_y + 16, kGlyphSync);
-    txt(c, fonts_.card_title, L"LightSuite updates", right_x + 64, up_y + 18,
-        right_x + right_w - 16, up_y + 40, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
-
-    const bool dev = platform::suite_dev_mode();
-    const bool self_job = job_active_ && job_type_ == JobType::SelfUpdate;
-    const bool available = suite_update_available() && suite_update_ready();
-    std::wstring status, hint;
-    COLORREF status_color = theme_.text;
-    bool show_progress = false;
-    int progress = -1;
-    if (dev) {
-        status = L"DEV build";
-        status_color = theme_.text2;
-        hint = L"Network checks, downloads and installs are disabled.";
-    } else if (self_job) {
-        if (job_status_.rfind(L"Downloading", 0) == 0) {
-            status = L"Downloading update\u2026";
-            if (job_percent_ >= 0)
-                status += L" " + std::to_wstring(job_percent_) + L"%";
-            status_color = theme_.accent;
-            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Fetching the setup from GitHub Releases.";
-            show_progress = job_percent_ >= 0;
-            progress = job_percent_;
-        } else if (job_status_.rfind(L"Verifying", 0) == 0) {
-            status = L"Verifying download\u2026";
-            status_color = theme_.accent;
-            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checking the SHA-256 checksum.";
-        } else {
-            status = L"Installing update\u2026";
-            status_color = theme_.accent;
-            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". LightSuite closes and restarts automatically.";
-        }
-    } else if (checking_) {
-        status = L"Checking for updates\u2026";
-        status_color = theme_.text2;
-        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Contacting GitHub Releases.";
-    } else if (!suite_install_error_.empty()) {
-        status = suite_install_error_;
-        status_color = theme_.bad;
-        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Click the button to retry the update.";
-    } else if (available) {
-        status = L"Update available: v" + core::format_version(suite_release_.version);
-        status_color = theme_.accent;
-        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Downloads, verifies SHA-256, then installs.";
-    } else if (suite_checked_ && suite_release_error_ && !suite_release_ok_) {
-        status = L"Could not check for updates";
-        status_color = theme_.text2;
-        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Check your connection and try again.";
-    } else if (suite_checked_) {
-        status = L"You're up to date";
-        status_color = theme_.good;
-        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checks GitHub Releases on start.";
-    } else {
-        status = L"Not checked yet";
-        status_color = theme_.text2;
-        hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checks GitHub Releases on start.";
-    }
-    txt(c, fonts_.body_strong, status, right_x + 16, up_y + 56, right_x + right_w - 16, up_y + 78,
-        DT_LEFT | DT_END_ELLIPSIS, status_color);
-    txt(c, fonts_.small, hint, right_x + 16, up_y + 80, right_x + right_w - 16, up_y + 96,
-        DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
-    if (show_progress) {
-        const int bar_l = right_x + 16;
-        const int bar_r = right_x + right_w - 16;
-        const int pct = std::max(0, std::min(100, progress));
-        c.round_fill(S(bar_l), S(up_y + 106), S(bar_r), S(up_y + 111), S(2),
-                     blend_color(theme_.control, theme_.border, 0.5));
-        if (pct > 0) {
-            const int fill_r = bar_l + std::max(4, (bar_r - bar_l) * pct / 100);
-            c.round_fill(S(bar_l), S(up_y + 106), S(fill_r), S(up_y + 111), S(2), theme_.accent);
-        }
-    }
+    // ---- Left column: Appearance card -------------------------------------
     {
+        const RECT& card = L.appearance_card;
+        const int card_l = static_cast<int>(card.left);
+        const int card_r = static_cast<int>(card.right);
+        const int inner_r = card_r - kSetCardPadX;
+        pill(c, card_l, static_cast<int>(card.top), card_r, static_cast<int>(card.bottom), 12,
+             theme_.card, theme_.border);
+        draw_card_header(card, kGlyphDisplay, L"Appearance");
+        {
+            const RECT& row = L.dock_row;
+            row_hover(row, Key{ Action::ToggleDock, 0 });
+            const int toggle_x = inner_r - 42;
+            const int text_r = toggle_x - 12;
+            row_label(row, kGlyphDisplay, L"Show suite dock", L"Icons over the taskbar.", text_r);
+            draw_switch(toggle_x, static_cast<int>(row.top) + (kSetRowH - 24) / 2,
+                        settings_.show_dock);
+        }
+        row_divider(L.dock_row);
+        {
+            const RECT& row = L.dock_mode_row;
+            static const wchar_t* const kModeLabels[2] = { L"Taskbar", L"Floating" };
+            const int mode = std::clamp(settings_.dock_mode, 0, 1);
+            const int text_r = static_cast<int>(L.dock_mode_seg[0].left) - 10;
+            row_label(row, kGlyphDisplay, L"Dock position",
+                      L"Taskbar slot or floating above the tray.", text_r);
+            draw_segmented2(c, L.dock_mode_seg, kModeLabels, mode, Action::SetDockMode,
+                            settings_.show_dock);
+        }
+        row_divider(L.dock_mode_row);
+        {
+            const RECT& row = L.dock_bg_row;
+            static const wchar_t* const kBgLabels[3] = { L"Clear", L"Subtle", L"Solid" };
+            const int mode = std::clamp(settings_.dock_background, 0, 2);
+            const int text_r = static_cast<int>(L.dock_bg_seg[0].left) - 10;
+            row_label(row, kGlyphInfo, L"Dock background", L"Behind the dock icons.", text_r);
+            draw_segmented(c, L.dock_bg_seg, kBgLabels, mode, Action::SetDockBackground,
+                           settings_.show_dock);
+        }
+    }
+
+    // ---- Right column: cards share icon + title header, status, action ----
+    const int right_w = static_cast<int>(L.update_card.right - L.update_card.left);
+    const int right_r = right_x + right_w;
+    {
+        const RECT& card = L.update_card;
+        const int up_y = static_cast<int>(card.top);
+        pill(c, right_x, up_y, right_r, static_cast<int>(card.bottom), 12, theme_.card, theme_.border);
+        draw_glyph_tile(c, right_x + 16, up_y + 16, kGlyphSync);
+        txt(c, fonts_.card_title, L"LightSuite updates", right_x + 64, up_y + 18, right_r - 16,
+            up_y + 40, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+
+        const bool dev = platform::suite_dev_mode();
+        const bool self_job = job_active_ && job_type_ == JobType::SelfUpdate;
+        const bool available = suite_update_available() && suite_update_ready();
+        std::wstring status, hint;
+        COLORREF status_color = theme_.text;
+        bool show_progress = false;
+        int progress = -1;
+        if (dev) {
+            status = L"DEV build";
+            status_color = theme_.text2;
+            hint = L"Network checks, downloads and installs are disabled.";
+        } else if (self_job) {
+            if (job_status_.rfind(L"Downloading", 0) == 0) {
+                status = L"Downloading update\u2026";
+                if (job_percent_ >= 0)
+                    status += L" " + std::to_wstring(job_percent_) + L"%";
+                status_color = theme_.accent;
+                hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Fetching the setup from GitHub Releases.";
+                show_progress = job_percent_ >= 0;
+                progress = job_percent_;
+            } else if (job_status_.rfind(L"Verifying", 0) == 0) {
+                status = L"Verifying download\u2026";
+                status_color = theme_.accent;
+                hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checking the SHA-256 checksum.";
+            } else {
+                status = L"Installing update\u2026";
+                status_color = theme_.accent;
+                hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". LightSuite closes and restarts automatically.";
+            }
+        } else if (checking_) {
+            status = L"Checking for updates\u2026";
+            status_color = theme_.text2;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Contacting GitHub Releases.";
+        } else if (!suite_install_error_.empty()) {
+            status = suite_install_error_;
+            status_color = theme_.warn;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Click the button to retry the update.";
+        } else if (available) {
+            status = L"Update available: v" + core::format_version(suite_release_.version);
+            status_color = theme_.accent;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Downloads, verifies SHA-256, then installs.";
+        } else if (suite_checked_ && suite_release_error_ && !suite_release_ok_) {
+            status = L"Could not check for updates";
+            status_color = theme_.warn;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Check your connection and try again.";
+        } else if (suite_checked_) {
+            status = L"You're up to date";
+            status_color = theme_.good;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checks GitHub Releases on start.";
+        } else {
+            status = L"Not checked yet";
+            status_color = theme_.text2;
+            hint = L"Installed v" LIGHTSUITE_VERSION_WIDE L". Checks GitHub Releases on start.";
+        }
+        txt(c, fonts_.body_strong, status, right_x + 16, up_y + 56, right_r - 16, up_y + 78,
+            DT_LEFT | DT_END_ELLIPSIS, status_color);
+        txt(c, fonts_.small, hint, right_x + 16, up_y + 80, right_r - 16, up_y + 96,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        if (show_progress) {
+            const int bar_l = right_x + 16;
+            const int bar_r = right_r - 16;
+            const int pct = std::max(0, std::min(100, progress));
+            c.round_fill(S(bar_l), S(up_y + 106), S(bar_r), S(up_y + 111), S(2),
+                         blend_color(theme_.control, theme_.border, 0.5));
+            if (pct > 0) {
+                const int fill_r = bar_l + std::max(4, (bar_r - bar_l) * pct / 100);
+                c.round_fill(S(bar_l), S(up_y + 106), S(fill_r), S(up_y + 111), S(2), theme_.accent);
+            }
+        }
         const std::wstring label = suite_update_label();
-        const int bw = std::max(120, text_w(fonts_.button, label) + 34);
-        const int bl = right_x + right_w - 16 - bw;
+        const int bw = static_cast<int>(L.update_action.right - L.update_action.left);
         const bool enabled = suite_update_enabled();
         const ButtonStyle bs = (available && enabled) ? ButtonStyle::Primary : ButtonStyle::Secondary;
-        draw_button(c, bl, up_y + 118, bw, 32, label, bs, Key{ Action::SuiteUpdateAction, 0 }, !enabled);
+        draw_button(c, static_cast<int>(L.update_action.left), static_cast<int>(L.update_action.top),
+                    bw, 32, label, bs, Key{ Action::SuiteUpdateAction, 0 }, !enabled);
     }
 
-    // Installation & readiness card (LightSuite-appropriate checks).
+    // Installation & readiness card (same icon + title header structure).
     {
         const platform::SuiteReadiness ready = platform::inspect_suite_readiness();
-        const int rd_y = kSetReadyY;
-        pill(c, right_x, rd_y, right_x + right_w, rd_y + kSetReadyH, 12, theme_.card, theme_.border);
-        txt(c, fonts_.card_title, L"Installation & readiness", right_x + 16, rd_y + 14,
-            right_x + right_w - 16, rd_y + 34, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        const RECT& card = L.ready_card;
+        const int rd_y = static_cast<int>(card.top);
+        pill(c, right_x, rd_y, right_r, static_cast<int>(card.bottom), 12, theme_.card, theme_.border);
+        draw_glyph_tile(c, right_x + 16, rd_y + 14, kGlyphInfo);
+        txt(c, fonts_.card_title, L"Installation & readiness", right_x + 64, rd_y + 18, right_r - 16,
+            rd_y + 40, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
         std::wstring summary;
         COLORREF summary_color = theme_.text2;
         if (ready.dev_mode) {
@@ -3777,49 +4689,121 @@ void MainWindow::paint_settings(Canvas& c)
             summary_color = theme_.good;
         } else if (ready.installed_for_all_users) {
             summary = L"Attention \u00B7 uninstaller missing";
-            summary_color = theme_.bad;
+            summary_color = theme_.warn;
         } else {
             summary = L"Ready \u00B7 portable or custom folder";
             summary_color = theme_.warn;
         }
-        txt(c, fonts_.body_strong, summary, right_x + 16, rd_y + 40, right_x + right_w - 16, rd_y + 62,
+        txt(c, fonts_.body_strong, summary, right_x + 16, rd_y + 56, right_r - 16, rd_y + 78,
             DT_LEFT | DT_END_ELLIPSIS, summary_color);
         const std::wstring details = L"v" + ready.version + L" \u00B7 " +
                                      (ready.uninstaller_present ? L"Uninstaller present" : L"No uninstaller") +
                                      L" \u00B7 " + (ready.data_dir_exists ? L"Data ready" : L"Data not created");
-        txt(c, fonts_.small, details, right_x + 16, rd_y + 66, right_x + right_w - 16, rd_y + 82,
+        txt(c, fonts_.small, details, right_x + 16, rd_y + 80, right_r - 16, rd_y + 96,
             DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
-        txt(c, fonts_.small, L"Install: " + ready.exe_dir, right_x + 16, rd_y + 88, right_x + right_w - 16,
-            rd_y + 104, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
-        txt(c, fonts_.small, L"Data: " + ready.data_dir, right_x + 16, rd_y + 108, right_x + right_w - 16,
-            rd_y + 124, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        const int path_w = right_w - 32;
+        const std::wstring install_prefix = L"Install: ";
+        const std::wstring data_prefix = L"Data: ";
+        const std::wstring install_line =
+            install_prefix +
+            middle_truncate(fonts_.small, ready.exe_dir,
+                            path_w - text_w(fonts_.small, install_prefix));
+        const std::wstring data_line =
+            data_prefix +
+            middle_truncate(fonts_.small, ready.data_dir,
+                            path_w - text_w(fonts_.small, data_prefix));
+        txt(c, fonts_.small, install_line, right_x + 16, rd_y + 104, right_r - 16, rd_y + 120,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        txt(c, fonts_.small, data_line, right_x + 16, rd_y + 124, right_r - 16, rd_y + 140,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
     }
 
-    // Right column bottom rows: data folder + GitHub.
-    for (int i = 0; i < 2; ++i) {
-        const int y = kSetLinkY + i * (kSetLinkH + kSetLinkGap);
-        pill(c, right_x, y, right_x + right_w, y + kSetLinkH, 12, theme_.card, theme_.border);
-        draw_glyph_tile(c, right_x + 16, y + 11, i == 0 ? kGlyphFolder : kGlyphLink);
-        const std::wstring title = i == 0 ? L"Data folder" : L"LightSuite on GitHub";
-        const std::wstring line = i == 0 ? platform::suite_data_dir() : L"github.com/LightSuite";
-        const std::wstring label = i == 0 ? L"Open folder" : L"Open";
-        const int bw = std::max(i == 0 ? 76 : 72, text_w(fonts_.button, label) + 34);
-        const int bl = right_x + right_w - 16 - bw;
-        txt(c, fonts_.card_title, title, right_x + 64, y + 9, right_x + right_w - 24, y + 26,
+    // Right column bottom cards: Data folder + GitHub (same structure).
+    {
+        const RECT& card = L.data_card;
+        const int y = static_cast<int>(card.top);
+        pill(c, right_x, y, right_r, static_cast<int>(card.bottom), 12, theme_.card, theme_.border);
+        draw_glyph_tile(c, right_x + 16, y + 13, kGlyphFolder);
+        txt(c, fonts_.card_title, L"Data folder", right_x + 64, y + 10, right_r - 24, y + 27,
             DT_LEFT | DT_END_ELLIPSIS, theme_.text);
-        txt(c, fonts_.small, line, right_x + 64, y + 29, bl - 10, y + 45, DT_LEFT | DT_END_ELLIPSIS,
+        const std::wstring path = platform::suite_data_dir();
+        const int path_w = static_cast<int>(L.data_path.right - L.data_path.left);
+        txt(c, fonts_.small, middle_truncate(fonts_.small, path, path_w),
+            static_cast<int>(L.data_path.left), y + 29, static_cast<int>(L.data_path.right), y + 47,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
+        const int bw = static_cast<int>(L.data_action.right - L.data_action.left);
+        draw_button(c, static_cast<int>(L.data_action.left), y + 14, bw, 32, L"Open folder",
+                    ButtonStyle::Secondary, Key{ Action::OpenDataFolder, 0 }, false);
+    }
+    {
+        const RECT& card = L.github_card;
+        const int y = static_cast<int>(card.top);
+        pill(c, right_x, y, right_r, static_cast<int>(card.bottom), 12, theme_.card, theme_.border);
+        draw_glyph_tile(c, right_x + 16, y + 13, kGlyphLink);
+        txt(c, fonts_.card_title, L"LightSuite on GitHub", right_x + 64, y + 10, right_r - 24, y + 27,
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        txt(c, fonts_.small, L"github.com/LightSuite", right_x + 64, y + 29,
+            static_cast<int>(L.github_action.left) - 10, y + 47, DT_LEFT | DT_END_ELLIPSIS,
             theme_.text2);
-        draw_button(c, bl, y + 13, bw, 30, label, ButtonStyle::Secondary,
-                    Key{ i == 0 ? Action::OpenDataFolder : Action::OpenGithub, 0 }, false);
+        const int bw = static_cast<int>(L.github_action.right - L.github_action.left);
+        draw_button(c, static_cast<int>(L.github_action.left), y + 14, bw, 32, L"Open",
+                    ButtonStyle::Secondary, Key{ Action::OpenGithub, 0 }, false);
+    }
+
+    // Themed popup painted last inside the scrolled content.
+    paint_app_mode_menu(c, L);
+
+    // Fixed chrome: opaque header/footer mask + scrollbar.
+    c.set_scroll_px(0, 0);
+    c.fill_rect(S(kSidebarW), 0, S(client_w_), S(kSetContentViewTop), theme_.bg);
+    c.fill_rect(S(kSidebarW), S(strip_top()), S(client_w_), S(client_h_), theme_.bg);
+    draw_header();
+    if (L.scrollbar_visible) {
+        const int sx = L.scrollbar_x;
+        c.round_fill(S(sx), S(L.scrollbar_track_y), S(sx + kSetScrollbarW),
+                     S(L.scrollbar_track_y + L.scrollbar_track_h), S(kSetScrollbarW / 2),
+                     blend_color(theme_.control, theme_.bg, 0.35));
+        c.round_fill(S(sx), S(L.scrollbar_thumb_y), S(sx + kSetScrollbarW),
+                     S(L.scrollbar_thumb_y + L.scrollbar_thumb_h), S(kSetScrollbarW / 2),
+                     blend_color(theme_.text2, theme_.bg, 0.25));
+    }
+}
+
+void MainWindow::paint_app_mode_menu(Canvas& c, const SettingsLayout& lay)
+{
+    if (!lay.menu_open)
+        return;
+    const RECT& m = lay.menu;
+    pill(c, m.left, m.top, m.right, m.bottom, 8, theme_.card, theme_.border);
+    const int current = lay.menu_app >= 0
+                            ? [&] {
+                                  const int ov = settings_.app_start_mode[static_cast<size_t>(lay.menu_app)];
+                                  return (ov >= 0 && ov <= 2) ? ov + 1 : 0;
+                              }()
+                            : 0;
+    for (int i = 0; i < 4; ++i) {
+        const RECT& r = lay.item[i];
+        if (i == dropdown_active_)
+            pill(c, r.left, r.top, r.right, r.bottom, 4, style_hover_fill(theme_), kNoEdge);
+        if (i == current) {
+            c.round_fill(S(static_cast<int>(r.left) + 2), S(static_cast<int>(r.top) + 9),
+                         S(static_cast<int>(r.left) + 5), S(static_cast<int>(r.bottom) - 9),
+                         S(1.5), theme_.accent);
+        }
+        const std::wstring label =
+            i == 0 ? app_mode_default_label(settings_.start_mode) : std::wstring(app_mode_menu_label(i));
+        txt(c, fonts_.body, label, static_cast<int>(r.left) + 14, static_cast<int>(r.top),
+            static_cast<int>(r.right) - 8, static_cast<int>(r.bottom),
+            DT_LEFT | DT_END_ELLIPSIS, theme_.text);
     }
 }
 
 void MainWindow::paint_strip(Canvas& c)
 {
-    const int cx = kContentX;
-    const int cw = kContentW;
-    const int top = kStripTop;
-    const int h = kStripH;
+    const int cx = content_x();
+    const int cw = content_w();
+    const int top = strip_top();
+    const int h = strip_h();
     const bool working = job_active_ || batch_active_;
     if (!working && !notice_visible_)
         return;
@@ -3857,6 +4841,76 @@ void MainWindow::paint_strip(Canvas& c)
         const COLORREF color = notice_error_ ? theme_.bad : theme_.good;
         txt(c, fonts_.icons, glyph, cx + 16, top, cx + 36, top + h, DT_CENTER, color);
         txt(c, fonts_.body, notice_, cx + 44, top, cx + cw - 16, top + h, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+    }
+}
+
+
+// ------------------------------------------------------------- Suite Dock ----
+
+void MainWindow::toggle_dock()
+{
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    settings_.show_dock = !settings_.show_dock;
+    // Persist off the UI thread: no FlushFileBuffers/AV/disk stall on toggle.
+    platform::save_settings_async(settings_);
+    const auto t1 = Clock::now();
+    dock_sync();
+    const auto t2 = Clock::now();
+    rebuild_hot();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    const auto t3 = Clock::now();
+    dock_last_toggle_save_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    dock_last_toggle_sync_ms_ = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    dock_last_toggle_ui_ms_ = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    dock_last_toggle_ms_ = std::chrono::duration<double, std::milli>(t3 - t0).count();
+}
+
+void MainWindow::set_dock_mode(int mode)
+{
+    mode = std::max(0, std::min(1, mode));
+    if (settings_.dock_mode == mode) {
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    settings_.dock_mode = mode;
+    platform::save_settings_async(settings_);
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::set_dock_background(int mode)
+{
+    mode = std::max(0, std::min(2, mode));
+    if (settings_.dock_background == mode) {
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    settings_.dock_background = mode;
+    platform::save_settings_async(settings_);
+    // The dock host watches settings.ini and repaints live (~250 ms).
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::dock_sync()
+{
+    // DEV is a read-only observer: the helper is never spawned there.
+    dock_enabled_ = settings_.show_dock && !platform::suite_dev_mode() && platform::suite_can_mutate();
+    if (!hwnd_)
+        return; // windowless harness: state only, never spawn/kill a real process
+    const bool running = platform::dock_host_running();
+    const core::DockHostAction action =
+        core::dock_host_action(dock_enabled_, platform::suite_dev_mode(), running);
+    if (action == core::DockHostAction::Start) {
+        // Ensure show_dock=1 is on disk before the helper loads settings.
+        platform::flush_settings();
+        platform::start_dock_host();
+    } else if (action == core::DockHostAction::Stop) {
+        platform::stop_dock_host();
     }
 }
 
@@ -4566,19 +5620,59 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         in_size_move_ = false;
         poll_links();
         return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        if (mmi) {
+            RECT rc{ 0, 0, S(kMinClientW), S(kMinClientH) };
+            AdjustWindowRectExForDpi(&rc, main_window_style(), FALSE, WS_EX_APPWINDOW,
+                                     static_cast<UINT>(std::max(96, dpi_)));
+            mmi->ptMinTrackSize.x = rc.right - rc.left;
+            mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+        }
+        return 0;
+    }
     case WM_SIZE:
+        settings_dismiss_popup();
         if (wp != SIZE_MINIMIZED) {
-            rebuild_hot();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            update_layout_size_from_hwnd();
+            if (!hwnd_ || client_w_ > 0) {
+                rebuild_hot();
+                if (hwnd_)
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+            }
         }
         return 0;
     case WM_DPICHANGED:
+        settings_dismiss_popup();
         sync_resolution_scale(static_cast<int>(HIWORD(wp)), hwnd_,
                               reinterpret_cast<const RECT*>(lp), false);
+        update_layout_size_from_hwnd();
         return 0;
     case WM_DISPLAYCHANGE:
+        settings_dismiss_popup();
         sync_resolution_scale(0, hwnd_, nullptr, false);
         return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE)
+            settings_dismiss_popup();
+        break;
+    case WM_KILLFOCUS:
+    case WM_CANCELMODE:
+        settings_dismiss_popup();
+        return 0;
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONDBLCLK:
+    case WM_NCRBUTTONDOWN:
+    case WM_NCMBUTTONDOWN:
+        settings_dismiss_popup();
+        return DefWindowProcW(hwnd_, msg, wp, lp);
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+        if (dropdown_open_app_ >= 0) {
+            settings_dismiss_popup();
+            return 0;
+        }
+        break;
     case WM_SETTINGCHANGE:
         if (wp == SPI_SETWORKAREA ||
             (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"WorkArea") == 0)) {
@@ -4602,9 +5696,41 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         EndPaint(hwnd_, &ps);
         return 0;
     }
+    case WM_MOUSEWHEEL: {
+        if (page_ == Page::Settings && dropdown_open_app_ >= 0) {
+            // Wheel while a dropdown is open closes it (no scroll/command).
+            settings_dismiss_popup();
+            return 0;
+        }
+        if (page_ == Page::Settings) {
+            const SettingsLayout lay = settings_layout();
+            if (lay.max_scroll > 0) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                if (delta != 0) {
+                    const int steps = delta > 0 ? -1 : 1;
+                    set_settings_scroll(settings_scroll_ + steps * kSetScrollStep);
+                    return 0;
+                }
+            }
+        }
+        break;
+    }
     case WM_MOUSEMOVE: {
         const int x = GET_X_LPARAM(lp);
         const int y = GET_Y_LPARAM(lp);
+        if (settings_scroll_drag_ && page_ == Page::Settings) {
+            const SettingsLayout lay = settings_layout();
+            if (lay.max_scroll > 0 && lay.scrollbar_visible) {
+                const int ly = MulDiv(y, 96, dpi_);
+                const int travel = lay.scrollbar_track_h - lay.scrollbar_thumb_h;
+                if (travel > 0) {
+                    const int top = ly - settings_scroll_drag_offset_;
+                    const int s = (top - lay.scrollbar_track_y) * lay.max_scroll / travel;
+                    set_settings_scroll(std::clamp(s, 0, lay.max_scroll));
+                }
+            }
+            return 0;
+        }
         if (drag_slider_ >= 0) {
             const int value = slider_value_from_x(drag_slider_, MulDiv(x, 96, dpi_));
             if (value != drag_value_) {
@@ -4619,6 +5745,14 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
             hover_ = k;
             invalidate_key_rect(old);
             invalidate_key_rect(k);
+        }
+        if (dropdown_open_app_ >= 0 && k.action == Action::SetAppStartMode &&
+            k.arg / 4 == dropdown_open_app_) {
+            const int active = k.arg % 4;
+            if (active != dropdown_active_) {
+                dropdown_active_ = active;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
         }
         if (!mouse_tracking_) {
             TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, hwnd_, 0 };
@@ -4645,6 +5779,30 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         SetFocus(hwnd_);
         const int x = GET_X_LPARAM(lp);
         const int y = GET_Y_LPARAM(lp);
+        const int lx = MulDiv(x, 96, dpi_);
+        const int ly = MulDiv(y, 96, dpi_);
+        if (settings_menu_press(lx, ly))
+            return 0;
+        if (page_ == Page::Settings) {
+            const SettingsLayout sl = settings_layout();
+            if (sl.scrollbar_visible && lx >= sl.scrollbar_x && lx < sl.scrollbar_x + kSetScrollbarW &&
+                ly >= sl.scrollbar_track_y && ly < sl.scrollbar_track_y + sl.scrollbar_track_h) {
+                settings_scroll_drag_ = true;
+                if (ly >= sl.scrollbar_thumb_y && ly < sl.scrollbar_thumb_y + sl.scrollbar_thumb_h) {
+                    settings_scroll_drag_offset_ = ly - sl.scrollbar_thumb_y;
+                } else {
+                    settings_scroll_drag_offset_ = sl.scrollbar_thumb_h / 2;
+                    const int travel = sl.scrollbar_track_h - sl.scrollbar_thumb_h;
+                    if (travel > 0) {
+                        const int s = (ly - sl.scrollbar_track_y - settings_scroll_drag_offset_) *
+                                      sl.max_scroll / travel;
+                        set_settings_scroll(std::clamp(s, 0, sl.max_scroll));
+                    }
+                }
+                SetCapture(hwnd_);
+                return 0;
+            }
+        }
         const Key k = find_hot(x, y);
         if (k.action == Action::Slider) {
             begin_slider_drag(k.arg, MulDiv(x, 96, dpi_));
@@ -4663,6 +5821,12 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONUP: {
         const int x = GET_X_LPARAM(lp);
         const int y = GET_Y_LPARAM(lp);
+        if (settings_scroll_drag_) {
+            settings_scroll_drag_ = false;
+            if (GetCapture() == hwnd_)
+                ReleaseCapture();
+            return 0;
+        }
         if (drag_slider_ >= 0) {
             const int id = drag_slider_;
             drag_value_ = slider_value_from_x(id, MulDiv(x, 96, dpi_));
@@ -4693,6 +5857,7 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_CAPTURECHANGED:
+        settings_scroll_drag_ = false;
         if (pressed_.valid() || drag_slider_ >= 0) {
             pressed_ = Key{};
             drag_slider_ = -1;
@@ -4700,6 +5865,49 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_KEYDOWN:
+        if (dropdown_open_app_ >= 0) {
+            const int app = dropdown_open_app_;
+            if (wp == VK_UP || wp == VK_DOWN) {
+                dropdown_active_ = (dropdown_active_ + (wp == VK_DOWN ? 1 : 3)) % 4;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_RETURN) {
+                const int choice = dropdown_active_;
+                settings_focus_app_ = app;
+                dropdown_open_app_ = -1;
+                set_app_start_mode(app, choice == 0 ? -1 : choice - 1);
+                return 0;
+            }
+            if (wp == VK_ESCAPE) {
+                close_mode_menu(true);
+                rebuild_hot();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+        } else if (page_ == Page::Settings && settings_focus_app_ >= 0 &&
+                   settings_focus_app_ < kAppCount) {
+            // Keyboard-focused dropdown (after a click or Esc): Up/Down cycles
+            // the mode in place, Enter/Space opens the popup, Esc drops focus.
+            const int app = settings_focus_app_;
+            if (wp == VK_UP || wp == VK_DOWN) {
+                const int cur =
+                    std::clamp(settings_.app_start_mode[static_cast<size_t>(app)] + 1, 0, 3);
+                const int next = (cur + (wp == VK_DOWN ? 1 : 3)) % 4;
+                set_app_start_mode(app, next == 0 ? -1 : next - 1);
+                return 0;
+            }
+            if (wp == VK_RETURN || wp == VK_SPACE) {
+                open_app_mode_menu(app);
+                return 0;
+            }
+            if (wp == VK_ESCAPE) {
+                close_mode_menu(false);
+                rebuild_hot();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+        }
         if (wp == VK_ESCAPE && confirm_uninstall_) {
             confirm_uninstall_ = false;
             rebuild_hot();
@@ -4721,7 +5929,8 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         if (wp == 1) {
             clear_notice();
             // Notice lives only in the bottom strip: repaint just that band.
-            RECT strip{ S(kContentX), S(kStripTop), S(kContentX + kContentW), S(kStripTop + kStripH) };
+            RECT strip{ S(content_x()), S(strip_top()), S(content_x() + content_w()),
+                        S(strip_top() + strip_h()) };
             InvalidateRect(hwnd_, &strip, FALSE);
             return 0;
         }
@@ -4767,11 +5976,19 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_QUIT_REQUEST:
         quit_app();
         return 0;
+    case WM_APP_DOCK_SETTINGS_CHANGED:
+        settings_ = platform::load_settings();
+        dock_sync();
+        rebuild_hot();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
     case WM_CLOSE:
-        if (!shutting_down_) {
-            hide_quick_panel();
-            ShowWindow(hwnd_, SW_HIDE);
-        }
+        // Default (Close to tray off): closing exits the hub completely. With
+        // "Close to tray" enabled the window hides in the tray and keeps
+        // running. An enabled Suite Dock keeps running in its own process in
+        // both cases. Busy jobs refuse through quit_app and keep the window open.
+        if (!shutting_down_)
+            close_requested();
         return 0;
     case WM_DESTROY:
         shutting_down_ = true;
@@ -4789,6 +6006,10 @@ LRESULT MainWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp)
         if (quick_hwnd_ && IsWindow(quick_hwnd_)) {
             DestroyWindow(quick_hwnd_);
             quick_hwnd_ = nullptr;
+        }
+        if (settings_tip_hwnd_ && IsWindow(settings_tip_hwnd_)) {
+            DestroyWindow(settings_tip_hwnd_);
+            settings_tip_hwnd_ = nullptr;
         }
         if (job_thread_.joinable())
             job_thread_.detach();

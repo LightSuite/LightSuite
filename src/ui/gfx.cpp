@@ -200,6 +200,8 @@ void Canvas::cleanup()
     stride_ = 0;
     ox_ = 0;
     oy_ = 0;
+    sx_ = 0;
+    sy_ = 0;
 }
 
 bool Canvas::begin(HDC target, int width, int height, COLORREF background, int dpi,
@@ -214,6 +216,8 @@ bool Canvas::begin(HDC target, int width, int height, COLORREF background, int d
     h_ = height;
     ox_ = origin_x;
     oy_ = origin_y;
+    sx_ = 0;
+    sy_ = 0;
     dpi_ = dpi > 0 ? dpi : 96;
 
     ThreadSurfaceCache& cache = thread_cache();
@@ -282,10 +286,10 @@ void Canvas::discard()
 
 void Canvas::fill_rect(int l, int t, int r, int b, COLORREF color)
 {
-    l -= ox_;
-    t -= oy_;
-    r -= ox_;
-    b -= oy_;
+    l -= ox_ + sx_;
+    t -= oy_ + sy_;
+    r -= ox_ + sx_;
+    b -= oy_ + sy_;
     l = std::max(l, 0);
     t = std::max(t, 0);
     r = std::min(r, w_);
@@ -305,10 +309,10 @@ void Canvas::fill_rect(int l, int t, int r, int b, COLORREF color)
 
 void Canvas::round_fill(int l, int t, int r, int b, int radius, COLORREF color)
 {
-    l -= ox_;
-    t -= oy_;
-    r -= ox_;
-    b -= oy_;
+    l -= ox_ + sx_;
+    t -= oy_ + sy_;
+    r -= ox_ + sx_;
+    b -= oy_ + sy_;
     if (r <= l || b <= t || !pixels_)
         return;
     if (radius < 0)
@@ -316,7 +320,7 @@ void Canvas::round_fill(int l, int t, int r, int b, int radius, COLORREF color)
     radius = std::min(radius, std::min((r - l) / 2, (b - t) / 2));
     if (radius == 0) {
         // l/t/r/b are already origin-relative; fill_rect subtracts again.
-        fill_rect(l + ox_, t + oy_, r + ox_, b + oy_, color);
+        fill_rect(l + ox_ + sx_, t + oy_ + sy_, r + ox_ + sx_, b + oy_ + sy_, color);
         return;
     }
 
@@ -407,13 +411,15 @@ void Canvas::text(const UiFont& font, const std::wstring& value, RECT rect, UINT
 {
     if (!dc_ || !pixels_ || !text_target_)
         return;
-    if (rect.right <= ox_ || rect.left >= ox_ + w_ || rect.bottom <= oy_ ||
-        rect.top >= oy_ + h_)
+    const int cx0 = ox_ + sx_;
+    const int cy0 = oy_ + sy_;
+    if (rect.right <= cx0 || rect.left >= cx0 + w_ || rect.bottom <= cy0 ||
+        rect.top >= cy0 + h_)
         return;
-    rect.left -= ox_;
-    rect.top -= oy_;
-    rect.right -= ox_;
-    rect.bottom -= oy_;
+    rect.left -= cx0;
+    rect.top -= cy0;
+    rect.right -= cx0;
+    rect.bottom -= cy0;
     text_draw(text_target_, dc_, w_, h_, pixels_, stride_, font, value, rect,
               format | DT_VCENTER | DT_SINGLELINE, color);
 }
@@ -422,8 +428,8 @@ void Canvas::blend_premul(int l, int t, int w, int h, const uint32_t* bgra_premu
 {
     if (!pixels_ || !bgra_premul || w <= 0 || h <= 0)
         return;
-    l -= ox_;
-    t -= oy_;
+    l -= ox_ + sx_;
+    t -= oy_ + sy_;
     const int y0 = std::max(0, -t);
     const int y1 = std::min(h, h_ - t);
     const int x0 = std::max(0, -l);

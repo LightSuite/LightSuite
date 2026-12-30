@@ -237,3 +237,13 @@ void AppIcons::draw(Canvas& canvas, int resource_id, int x, int y, int size_px, 
         return;
     canvas.blend_premul(x, y, size_px, size_px, img->pixels.data(), size_px * 4);
 }
+
+const std::vector<uint32_t>* AppIcons::pixels(int resource_id, int size_px, bool enabled)
+{
+    if (size_px <= 0)
+        return nullptr;
+    const Image* img = image(resource_id, size_px, enabled);
+    if (!img || img->pixels.empty())
+        return nullptr;
+    return &img->pixels;
+}

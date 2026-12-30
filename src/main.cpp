@@ -15,6 +15,7 @@
 #include "core/catalog.h"
 #include "core/identity.h"
 #include "platform/platform.h"
+#include "ui/dock_window.h"
 #include "ui/main_window.h"
 #include "ui/text.h"
 
@@ -114,6 +115,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool quit_flag = false;
     bool version_flag = false;
     bool quick_flag = false;
+    bool dock_host_flag = false;
     bool dev_mode = exe_name_is_dev();
     std::wstring page;
     DWORD wait_pid = 0;
@@ -131,6 +133,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 version_flag = true;
             } else if (arg == L"--quick") {
                 quick_flag = true;
+            } else if (arg == L"--dock-host") {
+                dock_host_flag = true;
             } else if (arg == L"--dev") {
                 dev_mode = true;
             } else if (arg.rfind(L"--page=", 0) == 0) {
@@ -161,6 +165,51 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                              L"Aborting instead of touching the installed app's data.");
             return 1;
         }
+    }
+
+    if (dock_host_flag) {
+        // Dedicated Suite Dock host: lightweight independent process (only the
+        // layered dock window, settings + embedded icons; no catalog, network,
+        // LightLink or hub UI). Its lifetime does not depend on the hub window.
+        if (dev_mode)
+            return 0; // DEV wall: dock inert/hidden, never touches the taskbar
+        HANDLE dock_mutex = CreateMutexW(nullptr, FALSE, identity.dock_mutex_name);
+        if (!dock_mutex)
+            return 1;
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(dock_mutex);
+            return 0; // single dock host per session
+        }
+        const HRESULT dock_com =
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        Gdiplus::GdiplusStartupInput dock_gdiplus_input;
+        ULONG_PTR dock_gdiplus_token = 0;
+        if (Gdiplus::GdiplusStartup(&dock_gdiplus_token, &dock_gdiplus_input, nullptr) !=
+            Gdiplus::Ok) {
+            if (SUCCEEDED(dock_com))
+                CoUninitialize();
+            CloseHandle(dock_mutex);
+            return 1;
+        }
+        if (!text_init()) {
+            Gdiplus::GdiplusShutdown(dock_gdiplus_token);
+            if (SUCCEEDED(dock_com))
+                CoUninitialize();
+            CloseHandle(dock_mutex);
+            return 1;
+        }
+        int dock_exit = 0;
+        {
+            DockWindow dock(instance, false);
+            if (dock.create())
+                dock_exit = dock.run();
+        }
+        text_shutdown();
+        Gdiplus::GdiplusShutdown(dock_gdiplus_token);
+        if (SUCCEEDED(dock_com))
+            CoUninitialize();
+        CloseHandle(dock_mutex);
+        return dock_exit;
     }
 
     SetCurrentProcessExplicitAppUserModelID(identity.aumid);
