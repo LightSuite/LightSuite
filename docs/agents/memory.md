@@ -2,6 +2,8 @@
 
 2026-12-31 | Document local production release workflow | README documents `scripts\release-local-run.ps1` for build, install, SHA-256 verification, and launch | pending
 
+- 2026-12-31 | LightSuite product and engineering portal | Published `docs-site/` on GitHub Pages with all 14 public apps, README screenshots/demos, feature summaries, engineering notes, source/build links, search and category filters; Playwright checked desktop/mobile, 14 cards, DDC/CI search, guide anchors and clean console; Pages run 52900137193 succeeded | pending
+
 Floating memory: newest entries first. Format: `date | user intent | summary of work done | commit`.
 Keep at most 30 entries; archive older entries under `docs/agents/history/`.
 
