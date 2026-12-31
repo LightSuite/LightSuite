@@ -20,6 +20,7 @@
   <a href="https://github.com/LightSuite/LightSuite/releases/latest">Download</a> ·
   <a href="#features">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
+    <a href="https://lightsuite.github.io/LightSuite/">Product &amp; engineering docs</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#building-from-source">Build from source</a> ·
@@ -98,7 +99,7 @@ Download the latest release from [GitHub Releases](https://github.com/LightSuite
 
 | Asset | What it is |
 |---|---|
-| `LightSuiteSetup.exe` | Recommended. All-users install with Start Menu and desktop shortcuts and an Apps entry. Silent install: `LightSuiteSetup.exe --unattended`. |
+| `LightSuite-v<version>-win64-setup.exe` | Recommended. All-users install with Start Menu and desktop shortcuts and an Apps entry. For a silent install, run the downloaded setup with `--unattended`. |
 | `LightSuite-v<version>-win64.zip` | Portable archive. Unzip and run `LightSuite.exe`. |
 
 Settings live in `%LOCALAPPDATA%\LightSuite` and are removed only when you pass `--remove-data` to the uninstaller.
@@ -126,7 +127,7 @@ Run `LightSuite.exe` normally, or start it the way you want:
 | Change start mode | Open **Settings** and pick Silent, Minimized or Off per app or for all apps |
 | Uninstall an app | Open its app page and use the uninstall button |
 | Hide the window | Close it; LightSuite stays in the tray |
-| Silent setup | Run `LightSuiteSetup.exe --unattended` |
+| Silent setup | Run the downloaded setup with `--unattended` |
 
 ## Building from source
 
@@ -136,6 +137,15 @@ Requires MinGW-w64 with `g++` and `windres` on `PATH`.
 scripts\build.ps1 -SkipTests   :: iteration: compile only, fast
 cmd /c scripts\build.bat       :: full gate: tests + setup (TEST_OK, LIGHTLINK_TEST_OK, BUILD_OK)
 ```
+
+To build, install, verify and launch the current production version locally:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\release-local-run.ps1
+```
+
+This closes the running app, runs the local release build and tests, packages the artifacts, installs the production build (showing UAC when needed), verifies the installed executable's SHA-256, and leaves the installed app running.
+
 
 <details>
 <summary>Under the hood</summary>
@@ -153,7 +163,6 @@ cmd /c scripts\build.bat       :: full gate: tests + setup (TEST_OK, LIGHTLINK_T
 
 - **Compatibility:** Windows 10 22H2 and Windows 11, x64.
 - **Offline use:** internet is needed only for release metadata and downloads. Installed apps stay fully usable offline.
-- **Private repositories:** the LightTaskMgr and LightExplorer repositories are currently private, so live GitHub release checks for those two apps stay unavailable until their repositories are public. The windowless harness exercises their catalog, asset, update, install and uninstall flows with fake release fixtures.
 - **Apps stay standalone:** LightSuite never writes another app's config or presets. Live controls go through LightLink, and the owner app remains the only writer.
 - **DEV sandbox:** `LightSuite-DEV.exe` / `--dev` uses isolated identity and blocks jobs, network, autostart, app launch and close, shell calls and LightLink.
 

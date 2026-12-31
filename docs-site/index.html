@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101722">
+  <meta name="description" content="Product and engineering guides for fourteen native Windows apps from LightSuite.">
+  <meta property="og:title" content="LightSuite — Windows tools, product &amp; engineering">
+  <meta property="og:description" content="Explore fourteen Windows products, their features, source maps and build instructions.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://lightsuite.github.io/LightSuite/">
+  <title>LightSuite — Windows tools, product &amp; engineering</title>
+  <link rel="icon" href="https://raw.githubusercontent.com/LightSuite/LightSuite/main/docs/screenshots/icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#catalog">Skip to products</a>
+  <header class="topbar" id="top">
+    <a class="brand" href="#top" aria-label="LightSuite documentation home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>LightSuite <small>PRODUCTS &amp; ENGINEERING</small></span></a>
+    <nav aria-label="Main navigation"><a href="#catalog">Products <span>14</span></a><a href="#engineering">Engineering</a><a href="#build">Build locally</a><a class="nav-github" href="https://github.com/LightSuite" target="_blank" rel="noopener noreferrer">GitHub ↗</a></nav>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy"><p class="eyebrow"><span></span> THE LIGHTSUITE TOOLBOX</p><h1 id="hero-title">Useful Windows tools.<br><em>Built to stay native.</em></h1><p class="hero-lede">Fourteen focused apps for audio, files, media and system work. Each one has its own purpose, source, release and guide.</p><div class="hero-actions"><a class="button primary" href="#catalog">Explore the products <span aria-hidden="true">↓</span></a><a class="button quiet" href="https://github.com/LightSuite" target="_blank" rel="noopener noreferrer">Browse the organization <span aria-hidden="true">↗</span></a></div></div>
+      <div class="hero-visual" aria-hidden="true"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="hero-window"><div class="window-chrome"><span></span><span></span><span></span><b>Light tools</b></div><div class="window-body"><i class="app-tile tile-blue">EX</i><i class="app-tile tile-violet">AP</i><i class="app-tile tile-green">CL</i><i class="app-tile tile-orange">MU</i><i class="app-tile tile-cyan">PV</i><i class="app-tile tile-rose">CV</i><i class="app-tile tile-lime">DT</i><i class="app-tile tile-slate">+7</i></div><div class="window-status"><span class="status-dot"></span> Fourteen standalone Windows apps</div></div><span class="float-tag tag-native">NATIVE WINDOWS</span><span class="float-tag tag-independent">INDEPENDENT BY DESIGN</span></div>
+      <div class="hero-foot"><span>PRODUCT GUIDES</span><span>TECHNICAL MAPS</span><span>BUILD INSTRUCTIONS</span><span>RELEASES</span></div>
+    </section>
+    <section class="catalog section" id="catalog" aria-labelledby="catalog-title">
+      <div class="section-heading"><div><p class="eyebrow">01 / THE CATALOG</p><h2 id="catalog-title">Find the right tool.</h2></div><p>Start with what you want to do. Open a product guide for its features, implementation notes and build command.</p></div>
+      <div class="catalog-tools"><label class="search-box"><span aria-hidden="true">⌕</span><input id="product-search" type="search" placeholder="Search products, features, or tech" autocomplete="off"><kbd>/</kbd></label><div class="filters" role="group" aria-label="Filter products by category"><button class="filter active" type="button" data-filter="all" aria-pressed="true">All <span>14</span></button><button class="filter" type="button" data-filter="system" aria-pressed="false">System</button><button class="filter" type="button" data-filter="media" aria-pressed="false">Media</button><button class="filter" type="button" data-filter="files" aria-pressed="false">Files</button><button class="filter" type="button" data-filter="data" aria-pressed="false">Data</button></div></div>
+      <p class="result-count" id="result-count" aria-live="polite">Showing 14 products</p><div class="product-grid" id="product-grid"></div><p class="empty-state" id="empty-state" hidden>No products match that search. Try a feature or a different category.</p>
+    </section>
+    <section class="engineering section" id="engineering" aria-labelledby="engineering-title"><div class="section-heading"><div><p class="eyebrow">02 / UNDER THE HOOD</p><h2 id="engineering-title">One family. Independent codebases.</h2></div><p>Every product has its own repository, package, version and README. Product details and engineering notes are paired below.</p></div><div class="detail-list" id="detail-list"></div></section>
+    <section class="build section" id="build" aria-labelledby="build-title"><div class="build-panel"><div><p class="eyebrow">03 / FOR CONTRIBUTORS</p><h2 id="build-title">Clone. Build. Run.</h2><p>Each app is developed and released from its own repository. Open that repo’s README for the complete toolchain, test harness and packaging notes.</p><a class="button primary" href="https://github.com/LightSuite" target="_blank" rel="noopener noreferrer">Choose a repository <span aria-hidden="true">↗</span></a></div><div class="terminal"><div class="terminal-bar"><span></span><span></span><span></span><b>PowerShell</b></div><pre><code><span>PS&gt;</span> git clone https://github.com/LightSuite/LightExplorer
+<span>PS&gt;</span> cd LightExplorer
+<span>PS&gt;</span> cmd /c scripts\build.bat
+<span class="terminal-ok">BUILD_OK</span></code></pre><p>Build prerequisites vary. The individual README is the source of truth.</p></div></div></section>
+    <section class="principles section" aria-label="Shared project principles"><div class="principle"><span>01</span><h3>Native first</h3><p>Windows apps built around the platform and its APIs.</p></div><div class="principle"><span>02</span><h3>One job, done well</h3><p>Each product has a clear workflow and a standalone release.</p></div><div class="principle"><span>03</span><h3>Readable engineering</h3><p>Source, build instructions and product limits live with each app.</p></div></section>
+  </main>
+  <footer class="footer"><a class="brand" href="#top"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>LightSuite <small>DOCUMENTATION</small></span></a><p>Fourteen Windows products. One place to learn how they work.</p><a href="https://github.com/LightSuite" target="_blank" rel="noopener noreferrer">LightSuite on GitHub ↗</a><span class="copyright">© <span id="year">2026</span> LightSuite</span></footer>
+  <script src="app.js"></script>
+</body>
+</html>

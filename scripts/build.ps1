@@ -38,7 +38,7 @@ function Assert-ManifestVersion([string]$root) {
         throw 'Could not parse version macros from src\app_version.h'
     }
     $want = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
-    foreach ($manifest in @('resources\app.manifest', 'src\setup\setup.manifest')) {
+    foreach ($manifest in @('resources\app.manifest')) {
         $text = Get-Content (Join-Path $root $manifest) -Raw
         if ($text -notmatch 'assemblyIdentity[^>]*\bversion="([^"]+)"' -or $Matches[1] -ne $want) {
             throw "$manifest version does not match app_version.h ($want)"
@@ -184,8 +184,10 @@ for ($i = 0; $i -lt $uiSources.Count; $i++) {
 }
 $mainObjs = Build-Objects @('src\main.cpp') 'main'
 
+$setupObjs = Build-Objects @('src\setup\setup.cpp') 'setup' @('-Isrc\ui')
+
 $appExe = Join-Path $Build 'LightSuite.exe'
-$appInputs = @($mainObjs) + @($coreObjs) + @($platformObjs) + @($uiObjs) + @($linkObj, $res)
+$appInputs = @($mainObjs) + @($setupObjs) + @($coreObjs) + @($platformObjs) + @($uiObjs) + @($linkObj, $res)
 if (Test-NeedsLink $appExe $appInputs) {
     Write-Host '  LINK build\LightSuite.exe'
     $linkArgs = $appInputs + @('-o', $appExe)
@@ -204,29 +206,9 @@ try {
     Write-Warning "Could not update $devExe (locked by a running DEV instance?): $($_.Exception.Message)"
 }
 
-# 5. Setup / uninstaller (embeds build\LightSuite.exe as RCDATA 501).
-$setupRes = Join-Path $Build 'lightsuite_setup.res'
-$setupResInputs = @('resources\LightSuiteSetup.rc', 'resources\lightsuite.ico', 'src\setup\setup.manifest',
-    'src\app_version.h', $appExe)
-if (Needs-Resource $setupRes $setupResInputs) {
-    Write-Host '  RC resources\LightSuiteSetup.rc'
-    & windres -I src -I resources resources\LightSuiteSetup.rc -O coff -o $setupRes
-    if ($LASTEXITCODE -ne 0) { throw 'setup resource compile failed' }
-}
-$setupObjs = Build-Objects @('src\setup\setup.cpp') 'setup' @('-Isrc\ui')
-$setupUiObjs = @()
-for ($i = 0; $i -lt $uiSources.Count; $i++) {
-    $n = Split-Path $uiSources[$i] -Leaf
-    if ($n -in @('theme.cpp', 'text.cpp', 'gfx.cpp', 'widgets.cpp')) { $setupUiObjs += $uiObjs[$i] }
-}
+# 5. Setup / uninstaller: the same binary under a setup name (no embedded payload).
 $setupExe = Join-Path $Build 'LightSuiteSetup.exe'
-if (Test-NeedsLink $setupExe ($setupObjs + $setupUiObjs + @($setupRes))) {
-    Write-Host '  LINK build\LightSuiteSetup.exe'
-    $linkArgs = @($setupObjs) + @($setupUiObjs) + @($setupRes, '-o', $setupExe)
-    & g++ @linkCommon @linkArgs @libs
-    if ($LASTEXITCODE -ne 0) { throw 'setup link failed' }
-    Assert-StaticRuntime $setupExe
-}
+Copy-Item -LiteralPath $appExe -Destination $setupExe -Force
 
 # 6. Windowless render harness (tests only; unity-includes main_window.cpp).
 $renderObjs = Build-Objects @('src\tests\render_main.cpp') 'render_main'

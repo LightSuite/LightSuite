@@ -9,7 +9,9 @@
 //                                 Internal: cleanup step run from a temp copy
 //   --elevated                    Internal: marks the elevated relaunch
 //
-// Payload: LightSuite.exe embedded as RCDATA resource 501.
+// Single binary: the setup is the app itself. main.cpp enters setup_entry() when
+// the file name contains "setup"/"uninstall" or a setup flag is passed, and
+// installing writes a copy of this exe. No embedded payload.
 
 #include <algorithm>
 #include <cstdio>
@@ -39,7 +41,6 @@
 
 namespace {
 
-constexpr UINT kPayloadResource = 501;
 constexpr wchar_t kAppName[] = L"LightSuite";
 constexpr wchar_t kPublisher[] = L"Daniel Khadour";
 constexpr wchar_t kRepoUrl[] = L"https://github.com/LightSuite";
@@ -215,20 +216,33 @@ bool delete_file_if_exists(const std::wstring& path)
     return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
 }
 
-bool write_payload(const std::wstring& target, std::wstring& error)
+// Writes this exe as the installed app. A fresh file (not CopyFileW) so the
+// download's Zone.Identifier stream is not carried into the install folder.
+bool write_app_exe(const std::wstring& target, std::wstring& error)
 {
-    HINSTANCE inst = GetModuleHandleW(nullptr);
-    HRSRC res = FindResourceW(inst, MAKEINTRESOURCEW(kPayloadResource), RT_RCDATA);
-    if (!res) {
-        error = L"The installer payload is missing.";
+    const std::wstring self = module_path();
+    if (lower_ws(self) == lower_ws(target))
+        return true;
+    std::vector<BYTE> image;
+    HANDLE src = CreateFileW(self.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (src != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER len{};
+        if (GetFileSizeEx(src, &len) && len.QuadPart > 0 && len.QuadPart < (64ll << 20)) {
+            image.resize(static_cast<size_t>(len.QuadPart));
+            DWORD got = 0;
+            if (!ReadFile(src, image.data(), static_cast<DWORD>(image.size()), &got, nullptr) ||
+                got != image.size())
+                image.clear();
+        }
+        CloseHandle(src);
+    }
+    if (image.empty()) {
+        error = L"Could not read the installer file.";
         return false;
     }
-    DWORD size = SizeofResource(inst, res);
-    const void* data = LockResource(LoadResource(inst, res));
-    if (!data || size == 0) {
-        error = L"Could not read the installer payload.";
-        return false;
-    }
+    const void* data = image.data();
+    const DWORD size = static_cast<DWORD>(image.size());
     HANDLE f = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 50; ++attempt) {
         f = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
@@ -390,7 +404,7 @@ bool install_product(const std::wstring& dir, bool create_desktop, bool create_s
     const std::wstring uninst = join_ws(dir, L"Uninstall.exe");
     close_running_app();
     std::wstring werr;
-    if (!write_payload(exe, werr))
+    if (!write_app_exe(exe, werr))
         return fail(werr);
     const std::wstring self = module_path();
     if (lower_ws(self) != lower_ws(uninst)) {
@@ -614,59 +628,11 @@ bool spawn_direct(const std::wstring& exe, DWORD& pid)
     return true;
 }
 
-bool spawn_with_shell_token(const std::wstring& exe, DWORD& pid)
-{
-    // Launch at the desktop shell's normal (non-elevated) integrity level by
-    // duplicating explorer's token. Deterministic, unlike passing the path
-    // through explorer.exe (which can fall back to opening Documents).
-    HWND shell = GetShellWindow();
-    if (!shell)
-        return false;
-    DWORD shell_pid = 0;
-    GetWindowThreadProcessId(shell, &shell_pid);
-    if (!shell_pid)
-        return false;
-    HANDLE shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell_pid);
-    if (!shell_proc)
-        return false;
-    HANDLE token = nullptr;
-    const bool opened = OpenProcessToken(shell_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &token) != FALSE;
-    CloseHandle(shell_proc);
-    if (!opened || !token)
-        return false;
-    HANDLE primary = nullptr;
-    const bool duplicated =
-        DuplicateTokenEx(token, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary,
-                         &primary) != FALSE;
-    CloseHandle(token);
-    if (!duplicated || !primary)
-        return false;
-    const std::wstring cmd = L"\"" + exe + L"\"";
-    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
-    mutable_cmd.push_back(L'\0');
-    const std::wstring workdir = parent_dir(exe);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    const bool created =
-        CreateProcessWithTokenW(primary, LOGON_WITH_PROFILE, exe.c_str(), mutable_cmd.data(), 0,
-                                nullptr, workdir.empty() ? nullptr : workdir.c_str(), &si, &pi) !=
-        FALSE;
-    CloseHandle(primary);
-    if (!created)
-        return false;
-    pid = pi.dwProcessId;
-    allow_child_foreground(pid);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
-
 void launch_app_unelevated(const std::wstring& exe)
 {
+    // Elevated setup hands the launch to explorer.exe so the app starts at the
+    // desktop shell's normal integrity level.
     DWORD pid = 0;
-    if (spawn_with_shell_token(exe, pid))
-        return;
     if (!is_elevated() && spawn_direct(exe, pid))
         return;
     wchar_t win[MAX_PATH] = L"";
@@ -1055,7 +1021,7 @@ Options parse_options()
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
+int setup_entry(HINSTANCE instance)
 {
     enable_dpi_awareness();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1065,21 +1031,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (g_opt.uninstall_continue) {
         std::wstring status;
         const bool ok = uninstall_cleanup(g_opt.uninstall_dir, g_opt.uninstall_remove_data, !g_opt.no_system, status);
-        // Self-delete the temp copy after this process exits.
-        wchar_t cmd[MAX_PATH + 64] = L"";
-        swprintf(cmd, std::size(cmd), L"cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q \"%ls\"", module_path().c_str());
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        std::vector<wchar_t> mutable_cmd(cmd, cmd + wcslen(cmd));
-        mutable_cmd.push_back(L'\0');
-        if (CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
-                           &si, &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
+        // The temp copy cannot delete itself while running. When elevated, let
+        // Windows remove it at the next reboot; otherwise the next uninstall
+        // overwrites it.
+        MoveFileExW(module_path().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         return ok ? 0 : 1;
     }
 
@@ -1125,22 +1080,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                                         error);
         if (ok && g_opt.relaunch && !g_opt.no_launch) {
             launch_app_unelevated(join_ws(dir, L"LightSuite.exe"));
-            // Hub self-update: remove the downloaded setup once this process exits.
-            wchar_t cmd[MAX_PATH + 64] = L"";
-            swprintf(cmd, std::size(cmd), L"cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q \"%ls\"",
-                     module_path().c_str());
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pi{};
-            std::vector<wchar_t> mutable_cmd(cmd, cmd + wcslen(cmd));
-            mutable_cmd.push_back(L'\0');
-            if (CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                               nullptr, &si, &pi)) {
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            }
         }
         return ok ? 0 : 1;
     }
