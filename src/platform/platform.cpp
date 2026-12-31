@@ -1123,11 +1123,21 @@ void app_request_show(const core::AppInfo& app) {
 
 bool close_app(const core::AppInfo& app) {
     if (suite_dev_mode()) return false;
-    HWND hwnd = find_app_main_window(app);
-    if (!hwnd)
+    if (!app.exe_name || !process_running(app.exe_name))
         return false;
-    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-    return true;
+    HWND hwnd = find_app_main_window(app);
+    if (hwnd)
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    // Most Light apps hide to the tray on WM_CLOSE, so wait briefly for a real exit and
+    // otherwise terminate the tray/hidden instance so Close really closes (Open/Close state
+    // follows the process, not the window visibility).
+    const DWORD start = GetTickCount();
+    while (GetTickCount() - start < 700) {
+        if (!process_running(app.exe_name))
+            return true;
+        Sleep(25);
+    }
+    return terminate_app(app);
 }
 
 bool launch_app(const core::AppInfo& app, const InstalledInfo& info) {

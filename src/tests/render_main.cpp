@@ -291,6 +291,7 @@ bool fake_close_app(const core::AppInfo& app)
     s.close_calls++;
     if (!s.close_ok)
         return false;
+    s.apps[static_cast<size_t>(app.id)].running = false;
     s.apps[static_cast<size_t>(app.id)].window_visible = false;
     return true;
 }
@@ -1529,7 +1530,7 @@ void print_not_covered()
 {
     static const wchar_t* const kNotCovered[] = {
         L"window.create_message_loop (windowless: no HWND, no WM_* dispatch/paint)",
-        L"tray.right_click_menu (modal TrackPopupMenuEx needs HWND)",
+        L"tray.right_click_menu (custom WS_POPUP themed menu needs HWND)",
         L"tray.single_click_panel_toggle (SetTimer/WM_TIMER + panel placement/capture)",
         L"quick.show_hide_placement (SetWindowPos/SetCapture/foreground need HWND)",
         L"splash.window_and_startup_wait (CreateWindowEx + timer)",
@@ -2342,7 +2343,7 @@ void flow_app_compressor_lifecycle()
 {
     const wchar_t* f = L"app_compressor_lifecycle";
     flow_begin();
-    fake_install(7, L"0.2.0", true, false);
+    fake_install(7, L"0.2.0", false, false);
     sync_state();
     set_release(7, L"0.2.0", L"0.2.1", 4300000);
     g_win->recompute_update_flags();
@@ -2546,10 +2547,10 @@ void flow_quick_actions()
     const wchar_t* f = L"quick_actions";
     flow_begin();
     fake_uninstalled(0);
-    fake_install(1, L"2.0.1", true, false);  // Open
+    fake_install(1, L"2.0.1", false, false);  // Open
     fake_install(2, L"2.0.1", false, false); // Update (release below)
     fake_uninstalled(3);                     // Install (release below)
-    fake_install(4, L"0.4.0", true, true);   // Close
+    fake_install(4, L"0.4.0", true, false);  // Close (running hidden in the tray)
     sync_state();
     set_release(1, L"2.0.1", L"2.0.1", 1000);
     set_release(2, L"2.0.1", L"2.1.0", 1000);
@@ -2618,7 +2619,7 @@ void flow_tray_hits()
     flow_assert(f, L"double.opens_main", !g_win->tray_click_pending_ && g_win->page_ == MainWindow::Page::Settings,
                 L"double click opens main (page preserved)");
     flow_png(f, L"01_after_dblclick", L"main");
-    std::printf("FLOW_NOT_COVERED tray.modal_menu (TrackPopupMenuEx needs HWND)\n");
+    std::printf("FLOW_NOT_COVERED tray.modal_menu (custom WS_POPUP themed menu needs HWND)\n");
     std::printf("FLOW_NOT_COVERED tray.panel_toggle_timer (WM_TIMER 2 + quick HWND)\n");
 }
 

@@ -14,6 +14,7 @@
 #include <shellapi.h>
 #include <windowsx.h>
 
+#include "themed_menu.h"
 #include "ui_style.h"
 #include "widgets.h"
 #include "core/identity.h"
@@ -767,7 +768,7 @@ bool MainWindow::suite_update_enabled() const
 std::wstring MainWindow::suite_update_label() const
 {
     if (platform::suite_dev_mode())
-        return L"Check now";
+        return L"Check updates";
     if (job_active_ && job_type_ == JobType::SelfUpdate) {
         if (job_status_.rfind(L"Downloading", 0) == 0)
             return L"Downloading\u2026";
@@ -779,7 +780,7 @@ std::wstring MainWindow::suite_update_label() const
         return L"Checking\u2026";
     if (suite_update_available() && suite_update_ready())
         return L"Download & Install";
-    return L"Check now";
+    return L"Check updates";
 }
 
 int MainWindow::installed_count() const
@@ -1997,12 +1998,25 @@ void MainWindow::activate_app_primary(int app)
         start_install_queue({ app }, true);
     } else if (st.installed.installed) {
         const core::AppInfo& info = core::app_info(static_cast<core::AppId>(app));
-        if (st.window_visible) {
-            // App window is open: the card/header action closes it.
-            if (!platform::close_app(info))
+        if (st.installed.running) {
+            // Running (visible window or hidden in the tray): the card/header action closes it.
+            if (platform::close_app(info)) {
+                st.installed.running = false;
+                st.window_visible = false;
+                silent_running_[static_cast<size_t>(app)] = false;
+                rebuild_hot();
+                if (hwnd_)
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+            } else {
                 set_notice(std::wstring(L"Could not close ") + info.name + L".", true);
+            }
         } else if (platform::launch_app(info, st.installed)) {
+            st.installed.running = true;
+            st.window_visible = true;
             silent_running_[static_cast<size_t>(app)] = false;
+            rebuild_hot();
+            if (hwnd_)
+                InvalidateRect(hwnd_, nullptr, FALSE);
         } else {
             set_notice(std::wstring(L"Could not open ") + info.name + L".", true);
         }
@@ -2221,16 +2235,32 @@ void MainWindow::activate(const Hot& hot)
         break;
     case Action::OpenApp:
         if (hot.arg >= 0 && hot.arg < kAppCount && apps_[hot.arg].installed.installed) {
-            if (platform::launch_app(core::app_info(static_cast<core::AppId>(hot.arg)), apps_[hot.arg].installed))
+            AppState& st = apps_[hot.arg];
+            if (platform::launch_app(core::app_info(static_cast<core::AppId>(hot.arg)), st.installed)) {
                 silent_running_[static_cast<size_t>(hot.arg)] = false;
-            else
+                st.installed.running = true;
+                st.window_visible = true;
+                rebuild_hot();
+                if (hwnd_)
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+            } else {
                 set_notice(L"Could not open the application.", true);
+            }
         }
         break;
     case Action::CloseApp:
         if (hot.arg >= 0 && hot.arg < kAppCount && apps_[hot.arg].installed.installed) {
-            if (!platform::close_app(core::app_info(static_cast<core::AppId>(hot.arg))))
+            AppState& st = apps_[hot.arg];
+            if (platform::close_app(core::app_info(static_cast<core::AppId>(hot.arg)))) {
+                st.installed.running = false;
+                st.window_visible = false;
+                silent_running_[static_cast<size_t>(hot.arg)] = false;
+                rebuild_hot();
+                if (hwnd_)
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+            } else {
                 set_notice(L"Could not close the application.", true);
+            }
         }
         break;
     case Action::InstallApp:
@@ -2652,11 +2682,11 @@ void MainWindow::rebuild_hot()
             const bool installed = st.installed.installed;
             const bool enabled = installed || (release_ready(st) && !busy());
             if (enabled) {
-                const std::wstring label = installed ? (st.window_visible ? L"Close" : L"Open") : L"Install";
+                const bool running = installed && st.installed.running;
+                const std::wstring label = running ? L"Close" : (installed ? L"Open" : L"Install");
                 const int bw = std::max(104, text_w(fonts_.button, label) + 44);
                 const int bl = kContentX + kContentW - bw;
-                const Action action = installed ? (st.window_visible ? Action::CloseApp : Action::OpenApp)
-                                                : Action::InstallApp;
+                const Action action = running ? Action::CloseApp : (installed ? Action::OpenApp : Action::InstallApp);
                 add_hot(bl, 20, bl + bw, 58, action, app);
             }
         }
@@ -2779,7 +2809,7 @@ void MainWindow::hero_rects(int& pl, int& pt, int& pw, int& ph, bool& p_enabled,
     pl = right - pw;
     has_secondary = !is_check;
     if (has_secondary) {
-        const std::wstring check = L"Check";
+        const std::wstring check = L"Check updates";
         sw = std::max(74, text_w(fonts_.button, check) + 32);
         sl = pl - 8 - sw;
         s_enabled = !checking_ && !busy();
@@ -2818,7 +2848,7 @@ std::wstring MainWindow::hero_primary_label(bool& enabled, bool& is_check) const
         enabled = false;
         return L"Checking\u2026";
     }
-    return L"Check now";
+    return L"Check updates";
 }
 
 bool MainWindow::card_action_enabled(int app) const
@@ -3311,7 +3341,8 @@ void MainWindow::paint_home(Canvas& c)
     hero_rects(pl, pt, pw, ph, p_en, has_s, sl, st, sw, sh, s_en, label);
     draw_button(c, pl, pt, pw, ph, label, ButtonStyle::Primary, Key{ Action::HeroPrimary, 0 }, !p_en);
     if (has_s)
-        draw_button(c, sl, st, sw, sh, L"Check", ButtonStyle::Secondary, Key{ Action::CheckUpdates, 0 }, !s_en);
+        draw_button(c, sl, st, sw, sh, L"Check updates", ButtonStyle::Secondary,
+                    Key{ Action::CheckUpdates, 0 }, !s_en);
 
     // App cards (compact grid: 8 apps = 4 rows above the status strip)
     const int grid_top = kHomeGridTop;
@@ -3360,10 +3391,13 @@ void MainWindow::paint_home(Canvas& c)
         txt(c, fonts_.small, info.tagline, tx, y + 56, x + card_w - 16, y + 72, DT_LEFT | DT_END_ELLIPSIS, theme_.text2);
 
         const bool enabled = card_action_enabled(i);
-        const bool window_open = installed && st.window_visible;
+        const bool running = installed && st.installed.running;
         const std::wstring blabel =
-            st.update_available ? L"Update" : (window_open ? L"Close" : (installed ? L"Open" : L"Install"));
-        const ButtonStyle bstyle = (installed && !st.update_available) ? ButtonStyle::Secondary : ButtonStyle::Primary;
+            st.update_available ? L"Update" : (running ? L"Close" : (installed ? L"Open" : L"Install"));
+        const ButtonStyle bstyle =
+            (!installed || st.update_available)
+                ? ButtonStyle::Primary
+                : (running ? ButtonStyle::Danger : ButtonStyle::Secondary);
         draw_button(c, btn_l, btn_t, 82, 30, blabel, bstyle, Key{ Action::CardAction, i }, !enabled);
     }
 }
@@ -3383,16 +3417,18 @@ void MainWindow::paint_app_page(Canvas& c)
     // Big action at the top right of every app page header: Close while the
     // app window is open, Open when installed (hidden/silent), Install when
     // missing.
-    const bool window_open = installed && st.window_visible;
-    const std::wstring header_label = window_open ? L"Close" : (installed ? L"Open" : L"Install");
+    const bool running = installed && st.installed.running;
+    const std::wstring header_label = running ? L"Close" : (installed ? L"Open" : L"Install");
     const bool header_enabled = installed || (release_ready(st) && !busy());
     const int header_bw = std::max(104, text_w(fonts_.button, header_label) + 44);
     const int header_bl = cx + cw - header_bw;
     const Action header_action =
-        window_open ? Action::CloseApp : (installed ? Action::OpenApp : Action::InstallApp);
-    draw_button(c, header_bl, 20, header_bw, 38, header_label,
-                window_open ? ButtonStyle::Secondary : ButtonStyle::Primary, Key{ header_action, app },
-                !header_enabled);
+        running ? Action::CloseApp : (installed ? Action::OpenApp : Action::InstallApp);
+    const ButtonStyle header_style =
+        !installed ? ButtonStyle::Primary
+                   : (running ? ButtonStyle::Danger : ButtonStyle::Secondary);
+    draw_button(c, header_bl, 20, header_bw, 38, header_label, header_style,
+                Key{ header_action, app }, !header_enabled);
     // Reuse the layout rebuild_hot computed for this app (state changes
     // always rebuild); fall back to computing when the cache is for another
     // app (first paint after a page switch before any rebuild).
@@ -4016,23 +4052,18 @@ void MainWindow::on_tray_message(WPARAM wp, LPARAM lp)
 
 void MainWindow::show_tray_menu()
 {
-    HMENU menu = CreatePopupMenu();
-    if (!menu)
-        return;
-    AppendMenuW(menu, MF_STRING, 1, L"Open LightSuite");
-    AppendMenuW(menu, MF_STRING | ((busy() || checking_) ? MF_GRAYED : 0), 2, L"Check for updates");
+    std::vector<ThemedMenuSpec> specs;
+    specs.emplace_back(L"Open LightSuite", 1);
+    specs.emplace_back(L"Check for updates", 2, false, false, !(busy() || checking_));
     if (suite_update_available() && suite_update_ready()) {
         const std::wstring label = L"Update LightSuite to v" + core::format_version(suite_release_.version);
-        AppendMenuW(menu, MF_STRING | (busy() ? MF_GRAYED : 0), 4, label.c_str());
+        specs.emplace_back(label, 4, false, false, !busy());
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 3, L"Quit LightSuite");
+    specs.emplace_back(L"", 0, true);
+    specs.emplace_back(L"Quit LightSuite", 3);
     POINT pt{};
     GetCursorPos(&pt);
-    SetForegroundWindow(hwnd_);
-    const int cmd = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, hwnd_, nullptr);
-    PostMessageW(hwnd_, WM_NULL, 0, 0);
-    DestroyMenu(menu);
+    const int cmd = show_themed_menu(hwnd_, theme_, fonts_, dpi_, pt, specs);
     if (cmd == 1) {
         hide_quick_panel();
         show_main(kShowDefault);
@@ -4178,7 +4209,8 @@ void MainWindow::quick_activate(const Hot& hot)
         break;
     case Action::CardAction: {
         const int app = hot.arg;
-        const bool opens_only = apps_[app].installed.installed && !apps_[app].update_available;
+        const bool opens_only = apps_[app].installed.installed &&
+                                !apps_[app].update_available && !apps_[app].installed.running;
         activate_app_primary(app);
         if (opens_only) {
             hide_quick_panel();
@@ -4391,10 +4423,13 @@ void MainWindow::paint_quick(HDC dc, int w, int h, const RECT* dirty)
         txt(c, fonts_.small, line, 56, y + 24, 244, y + 38, DT_LEFT | DT_END_ELLIPSIS, line_color);
 
         const bool enabled = card_action_enabled(i);
-        const bool window_open = installed && st.window_visible;
+        const bool running = installed && st.installed.running;
         const std::wstring blabel =
-            st.update_available ? L"Update" : (window_open ? L"Close" : (installed ? L"Open" : L"Install"));
-        const ButtonStyle bstyle = (installed && !st.update_available) ? ButtonStyle::Secondary : ButtonStyle::Primary;
+            st.update_available ? L"Update" : (running ? L"Close" : (installed ? L"Open" : L"Install"));
+        const ButtonStyle bstyle =
+            (!installed || st.update_available)
+                ? ButtonStyle::Primary
+                : (running ? ButtonStyle::Danger : ButtonStyle::Secondary);
         draw_button(c, 250, y + 9, 76, 28, blabel, bstyle, Key{ Action::CardAction, i }, !enabled);
     }
 
