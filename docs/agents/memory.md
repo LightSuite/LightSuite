@@ -1,4 +1,7 @@
-# Agent Memory — LightSuite
+# Agent Memory - LightSuite
+
+- 2026-12-31 | Release v0.3.11 | Bumped 0.3.11 (`app_version.h`, `resources\app.manifest`, `src\setup\setup.manifest`); tag v0.3.9/v0.3.10 already occupied by prior non-main commits, so next free patch used; release-local full build TEST_OK 367 / LIGHTLINK_TEST_OK 24 / BUILD_OK, zip sha `28d3760b…09f3`, setup sha `7eebf382…1434`; setup `--unattended --no-launch` installed hash `B44F82A128F6A21A286E4D2BA0056FFA5E0D3FBAE697FD051499BE6EF6793549` == build, relaunched PID 13292; GitHub release v0.3.11 published | pending
+- 2026-12-31 | Issue #7 tray menu cursor guard | themed_menu popup returns HTCLIENT on WM_NCHITTEST and forces IDC_ARROW on WM_SETCURSOR (matches tray flyout guards); TEST_OK 367 / LIGHTLINK_TEST_OK 24, release-local 0.3.8, setup --unattended --no-launch installed hash DB2CD76432E87CFC12EE07663F7F18D52B320222513DDB0CF87FCB9A1DDA428D == build, PID 19408 | pending
 
 Floating memory: newest entries first. Format: `date | user intent | summary of work done | commit`.
 Keep at most 30 entries; archive older entries under `docs/agents/history/`.
