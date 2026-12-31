@@ -20,6 +20,7 @@
   <a href="https://github.com/LightSuite/LightSuite/releases/latest">Download</a> ·
   <a href="#features">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
+    <a href="https://lightsuite.github.io/LightSuite/">Product &amp; engineering docs</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#building-from-source">Build from source</a> ·
@@ -162,7 +163,6 @@ This closes the running app, runs the local release build and tests, packages th
 
 - **Compatibility:** Windows 10 22H2 and Windows 11, x64.
 - **Offline use:** internet is needed only for release metadata and downloads. Installed apps stay fully usable offline.
-- **Private repositories:** the LightTaskMgr and LightExplorer repositories are currently private, so live GitHub release checks for those two apps stay unavailable until their repositories are public. The windowless harness exercises their catalog, asset, update, install and uninstall flows with fake release fixtures.
 - **Apps stay standalone:** LightSuite never writes another app's config or presets. Live controls go through LightLink, and the owner app remains the only writer.
 - **DEV sandbox:** `LightSuite-DEV.exe` / `--dev` uses isolated identity and blocks jobs, network, autostart, app launch and close, shell calls and LightLink.
 
