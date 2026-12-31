@@ -99,7 +99,7 @@ Download the latest release from [GitHub Releases](https://github.com/LightSuite
 
 | Asset | What it is |
 |---|---|
-| `LightSuiteSetup.exe` | Recommended. All-users install with Start Menu and desktop shortcuts and an Apps entry. Silent install: `LightSuiteSetup.exe --unattended`. |
+| `LightSuite-v<version>-win64-setup.exe` | Recommended. All-users install with Start Menu and desktop shortcuts and an Apps entry. For a silent install, run the downloaded setup with `--unattended`. |
 | `LightSuite-v<version>-win64.zip` | Portable archive. Unzip and run `LightSuite.exe`. |
 
 Settings live in `%LOCALAPPDATA%\LightSuite` and are removed only when you pass `--remove-data` to the uninstaller.
@@ -127,7 +127,7 @@ Run `LightSuite.exe` normally, or start it the way you want:
 | Change start mode | Open **Settings** and pick Silent, Minimized or Off per app or for all apps |
 | Uninstall an app | Open its app page and use the uninstall button |
 | Hide the window | Close it; LightSuite stays in the tray |
-| Silent setup | Run `LightSuiteSetup.exe --unattended` |
+| Silent setup | Run the downloaded setup with `--unattended` |
 
 ## Building from source
 

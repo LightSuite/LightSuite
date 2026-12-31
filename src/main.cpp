@@ -18,6 +18,8 @@
 #include "ui/main_window.h"
 #include "ui/text.h"
 
+int setup_entry(HINSTANCE instance); // setup/setup.cpp
+
 namespace {
 
 void enable_per_monitor_dpi()
@@ -104,10 +106,44 @@ bool exe_name_is_dev()
     return core::exe_name_is_dev(std::wstring(buf, len));
 }
 
+// The installer and uninstaller are this same binary: chosen by file name
+// (LightSuite-vX-win64-setup.exe, Uninstall.exe) or by a setup flag.
+bool wants_setup_mode()
+{
+    wchar_t path[MAX_PATH * 4] = {};
+    GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    std::wstring name(path);
+    const size_t slash = name.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        name = name.substr(slash + 1);
+    CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
+    if (name.find(L"setup") != std::wstring::npos || name.find(L"uninstall") != std::wstring::npos)
+        return true;
+
+    static const wchar_t* const kSetupFlags[] = {
+        L"--uninstall", L"--uninstall-continue", L"--unattended", L"--elevated",
+        L"--no-system", L"--no-shortcuts", L"--no-desktop", L"--no-startmenu",
+        L"--no-launch", L"--relaunch", L"--startup", L"--no-startup",
+        L"--remove-data", L"--auto", L"--dir"};
+    bool found = false;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc && !found; ++i)
+            for (const wchar_t* flag : kSetupFlags)
+                found = found || wcscmp(argv[i], flag) == 0;
+        LocalFree(argv);
+    }
+    return found;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
+    if (wants_setup_mode())
+        return setup_entry(instance);
+
     enable_per_monitor_dpi();
 
     bool start_minimized = false;

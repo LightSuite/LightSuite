@@ -84,7 +84,7 @@ Known visual gaps (seen in screenshots; some captures were mid-edit: confirm in 
 - Data lives in `%LOCALAPPDATA%\LightSuite` (`settings.ini`), removed only with `--remove-data`.
   No hardcoded machine paths; all DEV/prod names/routes/captions come from
   `core::suite_identity()`.
-- Version: single source `src\app_version.h`; keep `src\setup\setup.manifest` (`X.Y.Z.0`)
+- Version: single source `src\app_version.h`; keep `resources\app.manifest` (`X.Y.Z.0`)
   manually synchronized; release tag `vX.Y.Z` must match header. Bump/tag/release only with
   explicit request.
 - UI changes: keep `ui_style.h`/theme/fonts centralized; update `docs\qa-coverage.md` and
