@@ -4163,6 +4163,9 @@ void MainWindow::show_quick_panel()
     // quick_proc) and its loss dismisses it too; WM_ACTIVATE alone did not
     // reliably close the panel when another app was clicked.
     SetCapture(quick_hwnd_);
+    // Capture suppresses WM_SETCURSOR; apply the panel's own cursor state
+    // (freshly reset to no hover -> arrow) instead of inheriting a stale one.
+    SetCursor(LoadCursorW(nullptr, quick_hover_.valid() ? IDC_HAND : IDC_ARROW));
 }
 
 void MainWindow::quick_rebuild_hot()
@@ -4238,6 +4241,8 @@ void MainWindow::quick_on_mouse_move(int x, int y)
         invalidate_quick_key_rect(old);
         invalidate_quick_key_rect(k);
     }
+    // Capture suppresses WM_SETCURSOR; mirror the hit-test cursor here.
+    SetCursor(LoadCursorW(nullptr, quick_hover_.valid() ? IDC_HAND : IDC_ARROW));
     if (!quick_tracking_) {
         TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, quick_hwnd_, 0 };
         TrackMouseEvent(&t);

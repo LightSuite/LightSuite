@@ -257,6 +257,9 @@ LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     }
     case WM_MOUSEMOVE: {
+        // While capture is held Windows skips WM_SETCURSOR, so the popup
+        // would otherwise keep the UI thread's stale cursor.
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         if (st->child_open)
             return 0;
         POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
@@ -445,6 +448,9 @@ int run_menu(HWND owner, const Theme& theme, const UiFont& label_font, const UiF
         ShowWindow(hwnd, SW_SHOWNA);
     }
     SetCapture(hwnd);
+    // Capture suppresses WM_SETCURSOR; force the arrow now instead of
+    // inheriting whatever the UI thread last set (wait/size cursors).
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     SetFocus(hwnd);
     MSG msg{};
     while (!st.done && IsWindow(hwnd)) {
